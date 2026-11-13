@@ -1,7 +1,6 @@
 import numpy as np
 import pandas as pd
 from dagster import Output, asset
-from pathlib import Path
 from src.dagster_data_mining.load_config import settings
 
 

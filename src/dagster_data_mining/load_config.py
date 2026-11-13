@@ -12,6 +12,7 @@ from pydantic_settings import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "config.toml"
 
+
 class PathsConfig(BaseModel):
     output_processed_tables: Path
     customer_path: Path
@@ -23,8 +24,6 @@ class PathsConfig(BaseModel):
     @classmethod
     def resolve_relative_paths(cls, path: Path) -> Path:
         return path if path.is_absolute() else PROJECT_ROOT / path
-    
-
 
 
 class Settings(BaseSettings):
