@@ -1,5 +1,5 @@
 import pandas as pd
-from dagster import asset, ConfigurableResource, Definitions
+from dagster import asset, ConfigurableResource
 
 from dagster_data_mining.load_config import settings
 
@@ -33,4 +33,3 @@ def raw_product_reference(paths: DataPaths) -> pd.DataFrame:
 def raw_product_snapshots(paths: DataPaths) -> pd.DataFrame:
     """Load the raw product snapshots data from a Parquet file."""
     return pd.read_parquet(paths.snapshot_path)
-
