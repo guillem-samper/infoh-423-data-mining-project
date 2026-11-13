@@ -1,6 +1,8 @@
 # Custom added
 data/
 .vscode/
+notebooks/
+.tmp*/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

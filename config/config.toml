@@ -1,0 +1,8 @@
+[paths]
+
+output_processed_tables = "data/processed"
+
+customer_path = "data/raw/customer_orders_2024-01_2026-08.parquet"
+pickup_path = "data/raw/pickup_point_orders_2024-01_2026-08.parquet"
+product_reference_path = "data/raw/product_reference.parquet"
+snapshot_path = "data/raw/product_snapshots_bruxelles_2024-01_2026-08.parquet"
