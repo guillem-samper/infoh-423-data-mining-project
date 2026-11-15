@@ -1,7 +1,22 @@
+import logging
+
 import numpy as np
 import pandas as pd
 from dagster import Output, asset
 from src.dagster_data_mining.load_config import settings
+
+logger = logging.getLogger(__name__)
+
+
+def save_dataset_in_disk(df: pd.DataFrame, file_name: str) -> None:
+    output_path = settings.paths.output_processed_tables / file_name
+
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(output_path, index=False)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.exception("Failed to save dataset to %s", output_path)
+        raise RuntimeError(f"Unable to save dataset '{file_name}' to disk.") from exc
 
 
 @asset
@@ -45,6 +60,8 @@ def clean_customers(raw_customers: pd.DataFrame) -> Output[pd.DataFrame]:
     # Filter dataset to keep only valid orders
     df_clean = df[valid_dlc & valid_ddm & valid_price_qty].copy()
 
+    save_dataset_in_disk(df=df, file_name="clean_customers.parquet")
+
     return Output(
         value=df_clean,
         metadata={
@@ -73,10 +90,12 @@ def clean_pickup_orders(raw_pickup_orders: pd.DataFrame) -> Output[pd.DataFrame]
     # Floor order_date to calendar day
     df["order_date"] = pd.to_datetime(df["order_date"]).dt.floor("D")
 
+    save_dataset_in_disk(df=df, file_name="clean_pickup_orders.parquet")
+
     return Output(
         value=df,
         metadata={
-            "total_pickup_orders": int(len(df)),
+            "total_pickup_orders": len(df),
         },
     )
 
@@ -112,6 +131,8 @@ def clean_product_reference(
     # Impute missing main categories using the EAN lookup
     df["main_category"] = df["main_category"].fillna(df["ean_code"].map(ean_to_cat))
     missing_after = int(df["main_category"].isna().sum())
+
+    save_dataset_in_disk(df=df, file_name="clean_product_reference.parquet")
 
     return Output(
         value=df,
@@ -163,6 +184,8 @@ def clean_product_snapshots(
 
     # Filter out invalid snapshots
     df_clean = df[snap_valid_dlc & snap_valid_ddm & snap_valid_price].copy()
+
+    save_dataset_in_disk(df=df, file_name="clean_product_snapshots.parquet")
 
     return Output(
         value=df_clean,
@@ -231,9 +254,7 @@ def data_availability(
     }
 
     # Save table in disk
-    output_path = settings.paths.output_processed_tables / "daily_availability.parquet"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    daily_availability.to_parquet(output_path, index=False)
+    save_dataset_in_disk(df=daily_availability, file_name="daily_availability.parquet")
 
     return Output(
         value=daily_availability,
