@@ -1,7 +1,7 @@
 # src/dagster_data_mining/definitions.py
 from pathlib import Path
 from dagster import Definitions, definitions, load_from_defs_folder
-from dagster_data_mining.defs.raw_ingestion import DataPaths
+from dagster_data_mining.defs.shared.raw_ingestion import DataPaths
 
 
 @definitions
