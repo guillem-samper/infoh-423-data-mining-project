@@ -3,7 +3,7 @@ import logging
 import numpy as np
 import pandas as pd
 from dagster import Output, asset
-from src.dagster_data_mining.load_config import settings
+from dagster_data_mining.load_config import settings
 
 logger = logging.getLogger(__name__)
 
