@@ -6,3 +6,13 @@ customer_path = "data/raw/customer_orders_2024-01_2026-08.parquet"
 pickup_path = "data/raw/pickup_point_orders_2024-01_2026-08.parquet"
 product_reference_path = "data/raw/product_reference.parquet"
 snapshot_path = "data/raw/product_snapshots_bruxelles_2024-01_2026-08.parquet"
+
+[products_bought_together]
+snapshot_category_batch_size = 100000
+minimum_joint_count = 50
+minimum_confidence = 0.1
+minimum_lift = 1.0
+maximum_itemset_length = 4
+discovery_start = 2024-12-02
+validation_start = 2026-03-01
+validation_end_exclusive = 2026-09-01
