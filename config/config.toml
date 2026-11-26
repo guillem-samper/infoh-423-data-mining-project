@@ -9,6 +9,7 @@ snapshot_path = "data/raw/product_snapshots_bruxelles_2024-01_2026-08.parquet"
 
 [products_bought_together]
 snapshot_category_batch_size = 100000
+significance_alpha = 0.05
 minimum_joint_count = 50
 minimum_confidence = 0.1
 minimum_lift = 1.0

@@ -29,6 +29,7 @@ class PathsConfig(BaseModel):
 
 class ProductsBoughtTogetherConfig(BaseModel):
     snapshot_category_batch_size: int = Field(default=100000, gt=0)
+    significance_alpha: float = Field(default=0.05, gt=0, lt=1)
     minimum_joint_count: int = Field(default=50, gt=0)
     minimum_confidence: float = Field(default=0.1, ge=0, le=1)
     minimum_lift: float = Field(default=1.0, ge=0)

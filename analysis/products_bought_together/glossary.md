@@ -180,6 +180,22 @@ indices.
 
 ## F
 
+### False discovery rate / Benjamini-Yekutieli correction
+
+The false discovery rate is the expected proportion of false rejections among
+rejected hypotheses. Benjamini-Yekutieli adjusts valid p-values for a defined
+family under arbitrary dependence between tests. It cannot fix invalid
+p-values. This stream's family contains distinct unordered side partitions
+across all levels and lengths, including degenerate tests.
+
+### Fisher exact test
+
+A test based on a 2-by-2 table of basket-level presence of both complete rule
+sides. The stream tests positive association against independence, conditional
+on the margins. Its nominal p-values assume independent, identically
+distributed baskets under the null; repeated customers, shared conditions or
+changing purchase probabilities can invalidate those assumptions.
+
 ### FP-Growth
 
 Frequent Pattern Growth compresses transactions into an FP-tree and mines
@@ -200,6 +216,13 @@ A discovery rule retained unchanged for later-period evaluation. Its later
 counts and measures are recalculated without mining a new later-period rule.
 The later period had also been examined in earlier work, so it is not a
 wholly untouched independent test for all study decisions.
+
+### Frozen future-holdout artifacts
+
+The selected rules, exact taxonomy mapping, settings and provenance manifest
+saved before a future evaluation. A genuinely untouched future holdout and
+valid statistical assumptions are needed for confirmatory interpretation;
+hashes and dates alone cannot prove that the holdout was untouched.
 
 ## H
 

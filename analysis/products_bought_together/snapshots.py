@@ -52,6 +52,7 @@ def summarize_snapshot_period(
     missing = set(SNAPSHOT_CONTEXT_COLUMNS).difference(snapshot_rows.columns)
     if missing:
         raise ValueError(f"Snapshot data is missing columns: {sorted(missing)}")
+
     taxonomy_columns = {"ean_code", "product_concept", "main_category"}
     if not taxonomy_columns.issubset(ean_taxonomy.columns):
         raise ValueError(
@@ -136,6 +137,7 @@ def summarize_snapshot_period(
         )
         if item_days.empty:
             continue
+
         item_days["in_stock"] = item_days["start_stock"].gt(0)
         item_days["discount_rate"] = 1 - item_days["new_price"] / item_days["old_price"]
         summary = (
@@ -185,6 +187,7 @@ def combine_snapshot_periods(monthly_contexts: list[pd.DataFrame]) -> pd.DataFra
     """
     if not monthly_contexts:
         return pd.DataFrame()
+
     monthly = pd.concat(monthly_contexts, ignore_index=True)
     if monthly.empty:
         return monthly

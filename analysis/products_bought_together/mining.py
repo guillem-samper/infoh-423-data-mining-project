@@ -69,8 +69,10 @@ def build_presence_matrix(
     """
     if metadata["order_id"].duplicated().any():
         raise ValueError("Basket metadata must contain one row per order.")
+
     if minimum_frequency < 1:
         raise ValueError("Minimum frequency must be positive.")
+
     pairs = (
         items.loc[
             items["order_id"].isin(metadata["order_id"]), ["order_id", item_column]
@@ -80,6 +82,7 @@ def build_presence_matrix(
     )
     if not pairs[item_column].map(lambda value: isinstance(value, str)).all():
         raise ValueError("Multi-item analysis requires string item identifiers.")
+
     counts = pairs.groupby(item_column)["order_id"].size()
     names = sorted(counts[counts.ge(minimum_frequency)].index.tolist())
     pairs = pairs.loc[pairs[item_column].isin(names)]
@@ -98,6 +101,7 @@ def build_presence_matrix(
     ).tocsc()
     if matrix.nnz != len(pairs):
         raise AssertionError("Presence matrix contains duplicate basket-item entries.")
+
     return matrix, names
 
 
@@ -123,6 +127,7 @@ def count_candidate_sets(
     for candidate in candidates:
         if not candidate:
             raise ValueError("Cannot count an empty itemset.")
+
         if any(item not in columns for item in candidate):
             result[candidate] = 0
             continue
@@ -138,7 +143,9 @@ def count_candidate_sets(
             rows = np.intersect1d(rows, other, assume_unique=True)
             if not len(rows):
                 break
+
         result[candidate] = int(len(rows))
+
     return result
 
 
@@ -176,8 +183,10 @@ def derive_rules(
     """
     if transaction_count <= 0 or min_count < 1:
         raise ValueError("A positive transaction count and minimum count are required.")
+
     if not 0 <= min_confidence <= 1 or min_lift < 0:
         raise ValueError("Invalid confidence or lift threshold.")
+
     rows = []
     # Keep pair traversal order for historical tie ranks; longer rules use
     # explicit item-side ordering to make ties reproducible.
@@ -197,6 +206,7 @@ def derive_rules(
                     <= transaction_count
                 ):
                     raise ValueError("Itemset support counts are inconsistent.")
+
                 support = joint / transaction_count
                 confidence = joint / antecedent_count
                 consequent_support = consequent_count / transaction_count
@@ -223,9 +233,11 @@ def derive_rules(
                         "consequent_coverage": joint / consequent_count,
                     }
                 )
+
     all_rules = pd.DataFrame(rows, columns=RULE_COLUMNS)
     if all_rules.empty:
         return all_rules, all_rules.copy()
+
     selected = all_rules.loc[
         all_rules["joint_count"].ge(min_count)
         & all_rules["confidence"].ge(min_confidence)
@@ -287,8 +299,10 @@ def mine_level(
     before = psutil.virtual_memory().available
     if metadata.empty or min_count < 1:
         raise ValueError("Discovery requires baskets and a positive minimum count.")
+
     if max_itemset_length != 4:
         raise ValueError("This analysis requires an itemset maximum length of four.")
+
     matrix, names = build_presence_matrix(items, metadata, item_column, min_count)
     support_counts = {}
     if len(names) >= 2:
@@ -309,16 +323,20 @@ def mine_level(
                 raise AssertionError(
                     "FP-Growth support does not map to a basket count."
                 )
+
             if count < min_count:
                 raise AssertionError(
                     "FP-Growth returned an itemset below the count floor."
                 )
+
             support_counts[tuple(sorted(itemset))] = count
+
         del sparse, frequent
     # Recount each mined subset independently before deriving directional rules.
     direct_counts = count_candidate_sets(matrix, names, set(support_counts))
     if support_counts != direct_counts:
         raise AssertionError(f"Direct support recount disagrees for {level}.")
+
     all_rules, selected = derive_rules(
         support_counts, len(metadata), level, min_count, min_confidence, min_lift
     )
@@ -362,6 +380,7 @@ def mine_level(
             else None,
             "sensitivity": sensitivity,
         }
+
     report = {
         "taxonomy_level": level,
         "discovery_baskets": len(metadata),

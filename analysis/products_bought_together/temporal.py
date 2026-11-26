@@ -87,12 +87,14 @@ def make_windows(start: pd.Timestamp, end: pd.Timestamp) -> dict:
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     if start >= end:
         raise ValueError("Validation window must have increasing boundaries.")
+
     windows = {"validation": (start, end)}
     for month in pd.period_range(start, end - pd.Timedelta(days=1), freq="M"):
         windows[str(month)] = (
             max(month.start_time, start),
             min((month + 1).start_time, end),
         )
+
     return windows
 
 
@@ -133,12 +135,15 @@ def evaluate_rule_windows(
     """
     if discovery_baskets <= 0 or min_count < 1:
         raise ValueError("Discovery count and minimum count must be positive.")
+
     if basket_metadata["order_id"].duplicated().any():
         raise ValueError("Basket metadata must contain one row per order.")
+
     rows = []
     for level, group in rules.groupby("taxonomy_level", sort=True):
         if level not in taxonomy_columns:
             raise ValueError(f"No basket item column is configured for {level}.")
+
         level_rules = list(group.itertuples(index=False))
         relevant = {
             item for rule in level_rules for item in rule.antecedent + rule.consequent
@@ -152,6 +157,7 @@ def evaluate_rule_windows(
                     tuple(sorted(rule.antecedent + rule.consequent)),
                 )
             )
+
         column = taxonomy_columns[level]
         relevant_items = basket_items.loc[basket_items[column].isin(relevant)]
         for period, (start, end) in windows.items():
@@ -162,6 +168,7 @@ def evaluate_rule_windows(
             n = len(window)
             if not n:
                 raise ValueError(f"Temporal window {period!r} contains no baskets.")
+
             matrix, names = build_presence_matrix(relevant_items, window, column)
             counts = count_candidate_sets(matrix, names, candidates)
             # Scale the discovery support floor to this window's basket count.
@@ -187,6 +194,7 @@ def evaluate_rule_windows(
                     status = "below_confidence_or_lift"
                 else:
                     status = "meets_thresholds"
+
                 rows.append(
                     {
                         "rule_id": make_rule_id(level, antecedent, consequent),
@@ -208,6 +216,7 @@ def evaluate_rule_windows(
                         "consequent_cooccurs": bool(b),
                     }
                 )
+
     return pd.DataFrame(rows, columns=WINDOW_COLUMNS)
 
 
@@ -242,6 +251,7 @@ def collect_item_snapshot_context(
     for period, (start, end) in windows.items():
         if period == "validation":
             continue
+
         snapshot_rows = pd.read_parquet(
             snapshot_path,
             columns=SNAPSHOT_CONTEXT_COLUMNS,
@@ -255,8 +265,10 @@ def collect_item_snapshot_context(
         )
         if report["unmatched_product_days"]:
             raise ValueError(f"Unmatched snapshot product-days in {period}.")
+
         contexts.append(context)
         audit.append({"period": period, **report, **taxonomy_report})
+
     context = combine_snapshot_periods(contexts)
     keys = sorted(
         {
@@ -282,10 +294,12 @@ def collect_item_snapshot_context(
     ]
     if context.empty:
         context = pd.DataFrame(columns=fields)
+
     result = desired.merge(
         context[fields], on=fields[:3], how="left", validate="one_to_one"
     )
     for column in ("snapshot_days", "in_stock_days"):
         result[column] = result[column].fillna(0).astype("int64")
+
     result["has_snapshot_context"] = result["snapshot_days"].gt(0)
     return result, pd.DataFrame(audit)

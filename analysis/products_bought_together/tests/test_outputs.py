@@ -50,6 +50,7 @@ class OutputTests(unittest.TestCase):
             labels, report = load_product_display_labels(
                 path, batch_size=2, expected_eans={"A", "B", "C", "D"}
             )
+
         self.assertEqual(labels, {"A": "Apple"})
         self.assertEqual(report["eans_with_multiple_product_names"], 1)
         self.assertEqual(report["eans_with_tied_most_common_product_names"], 1)

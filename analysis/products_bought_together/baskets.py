@@ -21,7 +21,9 @@ import pyarrow.parquet as pq
 # ---------------------------------------------------------------------------
 
 
-def load_snapshot_category_pairs(snapshot_path: Path, batch_size: int) -> pd.DataFrame:
+def load_snapshot_category_pairs(
+    snapshot_path: Path, batch_size: int, end_exclusive=None
+) -> pd.DataFrame:
     """Load unique, non-null EAN/category pairs from a snapshot Parquet file.
 
     Args:
@@ -37,19 +39,35 @@ def load_snapshot_category_pairs(snapshot_path: Path, batch_size: int) -> pd.Dat
     """
     if batch_size < 1:
         raise ValueError("Snapshot category batch size must be positive.")
+
     if not snapshot_path.exists():
         raise FileNotFoundError(f"Snapshot input does not exist: {snapshot_path}")
 
     parquet = pq.ParquetFile(snapshot_path)
     required_columns = {"ean_code", "category"}
+    if end_exclusive is not None:
+        required_columns.add("snapshot_date")
+
     if not required_columns.issubset(parquet.schema_arrow.names):
         raise ValueError("Snapshot input lacks EAN or category columns.")
 
     category_pairs = set()
+    columns = ["ean_code", "category"]
+    if end_exclusive is not None:
+        columns.append("snapshot_date")
+
     for batch in parquet.iter_batches(
-        columns=["ean_code", "category"], batch_size=batch_size, use_threads=True
+        columns=columns, batch_size=batch_size, use_threads=True
     ):
-        frame = batch.to_pandas().dropna(subset=["ean_code", "category"])
+        frame = batch.to_pandas()
+        if end_exclusive is not None:
+            dates = normalize_calendar_day(frame["snapshot_date"])
+            if dates.isna().any():
+                raise ValueError("Snapshot dates must be valid when freezing taxonomy.")
+
+            frame = frame.loc[dates.lt(pd.Timestamp(end_exclusive))]
+
+        frame = frame[["ean_code", "category"]].dropna()
         frame = frame.drop_duplicates(["ean_code", "category"])
         category_pairs.update(frame.itertuples(index=False, name=None))
 
@@ -70,6 +88,7 @@ def normalize_calendar_day(values: pd.Series) -> pd.Series:
     if parsed.dt.tz is not None:
         # Match Stream 1: drop timezone metadata without shifting the calendar date.
         parsed = parsed.dt.tz_localize(None)
+
     return parsed.dt.floor("D")
 
 
@@ -168,12 +187,15 @@ def prepare_product_taxonomy(
     required_catalog_columns = {"ean_code", "product_concept", "main_category"}
     if not required_catalog_columns.issubset(product_reference.columns):
         raise ValueError("Product reference lacks required taxonomy columns.")
+
     if product_reference["ean_code"].isna().any():
         raise ValueError("Product reference contains missing EAN keys.")
+
     if product_reference["ean_code"].duplicated().any():
         raise ValueError(
             "Product reference EAN must be unique before the taxonomy join."
         )
+
     if not {"ean_code", "category"}.issubset(snapshot_categories.columns):
         raise ValueError("Snapshot category lookup lacks required columns.")
 
@@ -314,12 +336,15 @@ def build_order_baskets(
     }
     if basket_items.duplicated(["order_id", "ean_code"]).any():
         raise AssertionError("Basket construction left duplicate order/EAN pairs.")
+
     if len(basket_metadata) != basket_items["order_id"].nunique():
         raise AssertionError("Basket metadata and basket-item order counts disagree.")
+
     if not basket_items["quantity"].gt(0).all():
         raise AssertionError(
             "Basket item quantities must remain positive after aggregation."
         )
+
     return basket_metadata, basket_items, coverage
 
 
@@ -338,11 +363,13 @@ def validate_order_key_metadata(order_lines: pd.DataFrame) -> dict:
     """
     if "order_id" not in order_lines.columns:
         raise ValueError("Customer orders lack the candidate order_id basket key.")
+
     keyed_lines = order_lines.loc[order_lines["order_id"].notna()].copy()
     if "order_datetime" in keyed_lines.columns:
         keyed_lines["order_date"] = normalize_calendar_day(
             keyed_lines["order_datetime"]
         )
+
     if "pick_up_date" in keyed_lines.columns:
         keyed_lines["pick_up_date"] = normalize_calendar_day(
             keyed_lines["pick_up_date"]
@@ -365,12 +392,14 @@ def validate_order_key_metadata(order_lines: pd.DataFrame) -> dict:
             dropna=False
         )
         consistency[column] = int(distinct_values.gt(1).sum())
+
     inconsistent = {column: count for column, count in consistency.items() if count}
     if inconsistent:
         raise ValueError(
             "Raw order_id metadata is inconsistent across lines: "
             f"{inconsistent}; do not treat order_id as a validated basket key."
         )
+
     return {
         "raw_rows_with_missing_order_id": int(order_lines["order_id"].isna().sum()),
         "raw_distinct_nonnull_order_ids": int(keyed_lines["order_id"].nunique()),

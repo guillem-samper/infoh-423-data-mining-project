@@ -12,7 +12,7 @@ The [showcase notebook](products_bought_together.ipynb) walks through the
 configured analysis from validated raw inputs to rule, temporal and snapshot
 summaries. It calls the existing pipeline rather than duplicating its logic.
 Open it from the project root with the project Python environment selected.
-The notebook writes its six aggregate Parquet outputs to a temporary directory
+The notebook writes its ten aggregate Parquet outputs to a temporary directory
 and does not replace the configured processed tables. It reads the configured
 raw inputs, so execution can take time. Outputs contain product identifiers
 and labels and are confidential; do not save or share executed notebook output.
@@ -37,7 +37,7 @@ without changing the project configuration:
 .\.venv\Scripts\python.exe -m analysis.products_bought_together.run --output-dir C:\path\to\output
 ```
 
-The analysis generates all six tables in a temporary staging directory first.
+The analysis generates all ten tables in a temporary staging directory first.
 Once generation succeeds, those files replace existing files of the same names;
 unrelated files are left untouched. Publication replaces files individually:
 if an I/O failure occurs during publication, some earlier files may already
@@ -56,6 +56,10 @@ other invalid data cause an error rather than a successful partial result.
 | `pbt_monthly_summary.parquet` | Monthly rule summaries by taxonomy and length |
 | `pbt_item_snapshot_context.parquet` | Per-item monthly and pooled stock/price context |
 | `pbt_snapshot_audit.parquet` | Monthly snapshot, taxonomy and label audit |
+| `pbt_hypothesis_tests.parquet` | Full pooled hypothesis family, counts, testability and adjusted p-values |
+| `pbt_rule_hypotheses.parquet` | Mapping from every frozen directional rule to its hypothesis |
+| `pbt_significant_rules.parquet` | Discovery rules passing the pooled significance filter, with test evidence |
+| `pbt_interesting_rules.parquet` | All significant directions also passing pooled practical thresholds, with review evidence |
 
 Aggregate tables contain product identifiers and labels, but not direct
 customer or order identifier columns. All rule sides and their labels are
@@ -69,6 +73,114 @@ Pair-only side-level monthly stock summaries are null for longer itemsets
 because a multi-item side has no single corresponding item. The Parquet files
 are confidential project data and must not
 be republished.
+
+## Significance and correction
+
+The existing later-period analysis is **exploratory** because that period was
+previously examined and the current taxonomy uses later snapshot history.
+For each discovery-selected rule, the pooled later baskets supply a 2-by-2
+table for the presence of the entire antecedent and entire consequent.
+A one-sided Fisher exact test tests for positive association. The global
+family comprises the distinct unordered side partitions of all selected rules
+across levels and lengths; reverse directions map to the same hypothesis.
+Different partitions of a triple or quadruple remain distinct. No later-period
+count, confidence or lift threshold filters this family before correction.
+
+Benjamini-Yekutieli adjusts the p-values across that full family at the
+configured `significance_alpha` (default 0.05). Degenerate margins are
+marked `degenerate_margin`, have a null raw p-value, and remain in the family
+with a correction input of 1. The filtered export contains testable directions
+whose adjusted p-value is at most alpha. It does not additionally require
+`validation_status` to be `meets_thresholds`; that practical status remains
+available. Existing exports, rankings and summaries still cover all
+discovery-selected rules. The mapping table joins `rule_id` to `hypothesis_id`,
+and the audit joins on `hypothesis_id`. Monthly tests are not performed.
+
+Fisher's nominal p-values assume independent, identically distributed baskets
+under the null. Repeated customers, shared day/location conditions and
+changing purchase probabilities may violate those assumptions. BY allows
+dependence between valid p-values but does not correct invalid p-values from
+dependent baskets; neither nominal significance nor FDR control is assured
+when the assumptions fail. The FDR family counts hypotheses, not directional
+rows. A significant association is not a causal or intervention effect.
+
+## Interesting-rule candidates
+
+The candidate dataset contains exactly the discovery-selected directions
+that pass both pooled practical validation (`validation_status` is
+`meets_thresholds`) and exploratory Fisher/BY significance. It includes all
+taxonomy levels and lengths, without a cap or removal of related directions.
+Ranks remain discovery ranks within each taxonomy and length; they do not
+compare levels or lengths directly. All existing rule and significance
+exports remain unchanged.
+
+Each row retains discovery and later-period rule metrics, thresholds, labels,
+significance evidence and identifiers. `consequent_baseline` and
+`validation_consequent_baseline` are the fractions of all baskets containing
+the whole consequent in the corresponding period. `itemset_group_id` is a
+JSON list of the taxonomy level and sorted complete itemset: it groups related
+directions for review without treating distinct splits as one hypothesis.
+
+`monthly_evidence` is a JSON list ordered by month, with each month's
+`period`, `transaction_count`, `joint_count`, `confidence` and `lift`.
+`item_snapshot_evidence` is a JSON list ordered by rule side and item, with
+`side`, `item`, `item_label`, `snapshot_days`, `in_stock_days`,
+`in_stock_rate` and `has_snapshot_context`. Unknown values are JSON null.
+These are observed per-item snapshot summaries, not simultaneous availability
+or customer exposure; absent context is not a stockout. Monthly variation
+does not establish seasonality or independent validation.
+
+Selection is exploratory and conditional on Fisher's assumptions, as
+described above. The dataset marks every row for business review; it does not
+prove that a recommendation is actionable or that an intervention will
+increase sales. These additions apply only to the default exploratory run,
+not the separate future-holdout workflow.
+
+## Freeze and evaluate a future holdout
+
+Only use this workflow when the operator can attest that the reference and
+selection inputs were available before the future holdout was observed, and
+the future holdout has not been inspected or used for tuning. Date checks and
+hashes cannot prove these statements. The supplied data end in August 2026;
+they do not provide a new future holdout for this workflow.
+
+1. Before observing future holdout data, freeze candidates into a new directory:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m analysis.products_bought_together.run --mode freeze --freeze-dir C:\path\to\freeze --attest
+   ```
+
+   The command mines the configured discovery period afresh and freezes its
+   rules, the entire EAN-to-concept/category mapping, thresholds, alpha and a
+   provenance manifest. Snapshot category imputation uses observations
+   strictly before `validation_end_exclusive`, the taxonomy cutoff. The
+   reference version and source files are hashed; the operator must verify
+   that the reference is appropriate for the freeze. This freeze may differ
+   from the exploratory run because its category history is cutoff-limited.
+   The manifest and Parquet artifacts remain confidential.
+
+2. After an untouched period has fully ended, configure `customer_path` to
+   include its order data and evaluate in a **new output directory**:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m analysis.products_bought_together.run --mode holdout --freeze-dir C:\path\to\freeze --output-dir C:\path\to\holdout-output --holdout-start YYYY-MM-DD --holdout-end YYYY-MM-DD --attest
+   ```
+
+   Dates are inclusive start and exclusive end. The start must be on a
+   calendar date after the freeze UTC date and no earlier than the taxonomy
+   cutoff; the end must be no later than the current UTC date. The command
+   verifies artifact hashes, uses the frozen mapping and family without
+   remining, and emits the same three significance tables. Unmapped new EANs
+   are reported in the aggregate basket audit, not assigned a new taxonomy.
+   The audit records the manifest and evaluation-order hashes and the
+   attestation. EAN display labels in the holdout filtered export are null
+   because later names are not used; product identifiers remain available.
+
+Neither operation overwrites its output files. Publication is staged but
+individual file replacements can leave a partial set on failure. Use a new
+directory if a partial set exists, and do not run concurrently into one
+directory. A holdout is only confirmatory conditional on the attestation,
+prespecified procedure and the statistical assumptions above.
 
 **Migration:** The four reused names (`pbt_rules.parquet`,
 `pbt_taxonomy_comparison.parquet`, `pbt_monthly_summary.parquet` and

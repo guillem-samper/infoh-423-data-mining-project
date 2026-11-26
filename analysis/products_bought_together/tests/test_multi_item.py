@@ -52,6 +52,7 @@ class MultiItemMiningTests(unittest.TestCase):
         for length in range(1, 5):
             for itemset in itertools.combinations("ABCD", length):
                 supports[itemset] = {1: 8, 2: 6, 3: 4, 4: 2}[length]
+
         all_rules, passing = derive_rules(supports, 10, "test", 2, 0.3, 0)
         self.assertEqual(len(all_rules.loc[all_rules.itemset_length.eq(3)]), 24)
         quad = all_rules.loc[all_rules.itemset_length.eq(4)]
@@ -275,6 +276,7 @@ class MultiItemTemporalTests(unittest.TestCase):
                 path,
                 make_windows(pd.Timestamp("2026-03-01"), pd.Timestamp("2026-04-01")),
             )
+
         pooled = context.loc[context.period.eq("validation")].set_index("item")
         self.assertEqual(len(pooled), 3)
         self.assertEqual(pooled.loc["A", "snapshot_days"], 1)
@@ -326,6 +328,7 @@ class MultiItemTemporalTests(unittest.TestCase):
                 path,
                 make_windows(pd.Timestamp("2026-03-01"), pd.Timestamp("2026-04-01")),
             )
+
         self.assertTrue(context.empty)
         self.assertIn("has_snapshot_context", context.columns)
 

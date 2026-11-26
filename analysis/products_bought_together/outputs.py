@@ -19,6 +19,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from analysis.products_bought_together.temporal import make_rule_id
+from analysis.products_bought_together.significance import evaluate_significance
+from analysis.products_bought_together.interestingness import build_interesting_rules
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +269,66 @@ for name, fields in (
         + [pa.field(key, kind) for key, kind in fields if key not in existing]
     )
 
+SCHEMAS["hypothesis_tests"] = pa.schema(
+    [
+        ("hypothesis_id", STR),
+        ("taxonomy_level", STR),
+        ("itemset_length", INT),
+        ("side_a", STR),
+        ("side_b", STR),
+        ("transaction_count", INT),
+        ("side_a_count", INT),
+        ("side_b_count", INT),
+        ("joint_count", INT),
+        ("testability", STR),
+        ("raw_p_value", FLOAT),
+        ("adjusted_p_value", FLOAT),
+        ("significant", BOOL),
+        ("family_size", INT),
+        ("alpha", FLOAT),
+        ("test", STR),
+        ("correction", STR),
+        ("evaluation_scope", STR),
+        ("evaluation_start", STR),
+        ("evaluation_end_exclusive", STR),
+        ("freeze_manifest_sha256", STR),
+        ("evaluation_orders_sha256", STR),
+        ("untouched_attested", BOOL),
+    ]
+)
+SIGNIFICANCE_FIELDS = [
+    ("hypothesis_id", STR),
+    ("raw_p_value", FLOAT),
+    ("adjusted_p_value", FLOAT),
+    ("family_size", INT),
+    ("alpha", FLOAT),
+    ("test", STR),
+    ("correction", STR),
+    ("evaluation_scope", STR),
+    ("evaluation_start", STR),
+    ("evaluation_end_exclusive", STR),
+    ("freeze_manifest_sha256", STR),
+    ("evaluation_orders_sha256", STR),
+    ("untouched_attested", BOOL),
+]
+SCHEMAS["significant_rules"] = pa.schema(
+    list(SCHEMAS["rules"])
+    + [pa.field(name, kind) for name, kind in SIGNIFICANCE_FIELDS]
+)
+SCHEMAS["interesting_rules"] = pa.schema(
+    list(SCHEMAS["significant_rules"])
+    + [
+        pa.field("itemset_group_id", STR),
+        pa.field("consequent_baseline", FLOAT),
+        pa.field("validation_consequent_baseline", FLOAT),
+        pa.field("monthly_evidence", STR),
+        pa.field("item_snapshot_evidence", STR),
+        pa.field("selection_reason", STR),
+        pa.field("review_status", STR),
+        pa.field("availability_status", STR),
+    ]
+)
+SCHEMAS["rule_hypotheses"] = pa.schema([("rule_id", STR), ("hypothesis_id", STR)])
 OUTPUT_FILE_NAMES = {name: f"pbt_{name}.parquet" for name in SCHEMAS}
 
 
@@ -297,11 +359,14 @@ def load_product_display_labels(
     """
     if batch_size < 1:
         raise ValueError("Snapshot label batch size must be positive.")
+
     if not snapshot_path.exists():
         raise FileNotFoundError(f"Snapshot input does not exist: {snapshot_path}")
+
     parquet = pq.ParquetFile(snapshot_path)
     if not {"ean_code", "product_name"}.issubset(parquet.schema_arrow.names):
         raise ValueError("Snapshot input lacks EAN or product-name columns.")
+
     name_counts: dict[object, Counter[str]] = defaultdict(Counter)
     rows_examined = 0
     for batch in parquet.iter_batches(
@@ -314,6 +379,7 @@ def load_product_display_labels(
         rows = rows.loc[rows["product_name"].ne("")]
         for ean_code, product_name in rows.itertuples(index=False, name=None):
             name_counts[ean_code][str(product_name)] += 1
+
     labels = {}
     tied_modes = 0
     multiple_names = 0
@@ -325,6 +391,7 @@ def load_product_display_labels(
             labels[ean_code] = modes[0]
         else:
             tied_modes += 1
+
     expected_count = len(expected_eans) if expected_eans is not None else None
     named_count = len(name_counts)
     return labels, {
@@ -455,8 +522,10 @@ def build_tables(
     )
     if prepared["rule_id"].duplicated().any():
         raise ValueError("Duplicate multi-item directional rules.")
+
     if windows.duplicated(["rule_id", "period"]).any():
         raise ValueError("Duplicate rule-window keys.")
+
     expected_ids = set(prepared["rule_id"])
     for period in window_counts:
         if set(windows.loc[windows.period.eq(period), "rule_id"]) != expected_ids:
@@ -517,6 +586,7 @@ def build_tables(
         prepared[f"{metric}_change"] = (
             prepared[f"validation_{metric}"] - prepared[metric]
         )
+
     for name, value in metadata.items():
         prepared[name] = value
 
@@ -540,6 +610,7 @@ def build_tables(
             validation = selected.loc[selected.period.eq("validation")]
             if len(validation) != len(current):
                 raise AssertionError("Validation rule counts do not match discovery.")
+
             constituent_items = {
                 item
                 for rule in current.itertuples()
@@ -552,6 +623,7 @@ def build_tables(
             ]
             if len(observed) != len(constituent_items):
                 raise AssertionError("Snapshot context is missing rule-item keys.")
+
             sensitivity = discovery["sensitivity"]
             profile = profiles[level]
             comparison = {
@@ -650,10 +722,12 @@ def build_tables(
                 comparison[status] = int(
                     validation["validation_status"].eq(status).sum()
                 )
+
             comparisons.append(comparison)
             for period, count in window_counts.items():
                 if period == "validation":
                     continue
+
                 frame = selected.loc[selected.period.eq(period)]
                 month = {
                     "taxonomy_level": level,
@@ -704,11 +778,14 @@ def build_tables(
                 else:
                     for name, _ in MONTHLY_CONTEXT_FIELDS[:6]:
                         month[name] = None
+
                 monthly.append(month)
+
     audit = snapshot_audit.copy()
     for name, value in {**label_fields, **metadata}.items():
         audit[name] = value
-    return {
+
+    tables = {
         "rules": prepared,
         "rule_windows": windows,
         "taxonomy_comparison": pd.DataFrame(
@@ -719,6 +796,53 @@ def build_tables(
         ),
         "item_snapshot_context": snapshot,
         "snapshot_audit": audit,
+    }
+    tests, links = evaluate_significance(
+        rules,
+        windows,
+        options.significance_alpha,
+        "exploratory",
+        options.validation_start.isoformat(),
+        options.validation_end_exclusive.isoformat(),
+    )
+    tables.update(build_significance_tables(prepared, tests, links))
+    tables["interesting_rules"] = build_interesting_rules(
+        tables["significant_rules"],
+        windows,
+        snapshot,
+        [period for period in window_counts if period != "validation"],
+    )
+    return tables
+
+
+def build_significance_tables(
+    prepared_rules: pd.DataFrame, tests: pd.DataFrame, links: pd.DataFrame
+) -> dict[str, pd.DataFrame]:
+    """Build full-family audit tables and filter significant rule directions.
+
+    Args:
+        prepared_rules: Fully shaped rule table with one row per direction.
+        tests: One result row for each unique partition hypothesis.
+        links: Mapping from every directional rule to its hypothesis.
+
+    Returns:
+        The full hypothesis audit, rule mapping and significant-rule tables.
+
+    Raises:
+        pandas.errors.MergeError: If join cardinality violates the declared keys.
+    """
+    evidence = links.merge(
+        tests, on="hypothesis_id", how="left", validate="many_to_one"
+    )
+    selected_columns = ["rule_id"] + [name for name, _ in SIGNIFICANCE_FIELDS]
+    selected = evidence.loc[evidence.significant.eq(True), selected_columns]
+    filtered = prepared_rules.merge(
+        selected, on="rule_id", how="inner", validate="one_to_one"
+    )
+    return {
+        "hypothesis_tests": tests,
+        "rule_hypotheses": links,
+        "significant_rules": filtered,
     }
 
 
@@ -744,17 +868,43 @@ def write_tables(tables: dict[str, pd.DataFrame], output_directory: Path) -> dic
     """
     if set(tables) != set(SCHEMAS):
         raise ValueError("Association output table set is incomplete.")
+
+    return write_table_subset(tables, output_directory)
+
+
+def write_table_subset(
+    tables: dict[str, pd.DataFrame], output_directory: Path
+) -> dict[str, Path]:
+    """Write a subset of known, typed and privacy-checked tables.
+
+    Args:
+        tables: Named DataFrames whose schemas are registered in ``SCHEMAS``.
+        output_directory: Directory in which to write configured filenames.
+
+    Returns:
+        A mapping from each written table name to its persisted path.
+
+    Raises:
+        ValueError: If table names, required columns or privacy checks are invalid.
+        AssertionError: If a Parquet schema or row count differs on readback.
+        OSError: If a filesystem operation fails.
+    """
+    if not set(tables).issubset(SCHEMAS):
+        raise ValueError("Unknown association output table.")
+
     encoded = {}
-    for name, schema in SCHEMAS.items():
-        frame = tables[name]
+    for name, frame in tables.items():
+        schema = SCHEMAS[name]
         _validate_privacy_safe_columns(frame, name)
         missing = set(schema.names).difference(frame.columns)
         if missing:
             raise ValueError(f"Output {name} lacks required columns: {sorted(missing)}")
+
         encoded[name] = pa.Table.from_pandas(
             frame[schema.names], schema=schema, preserve_index=False, safe=True
         ).replace_schema_metadata(None)
-    # Convert and validate every table before writing any file.
+    # Convert every table first so schema or privacy errors cannot leave a
+    # partially written set of outputs.
     output_directory.mkdir(parents=True, exist_ok=True)
     output = {}
     for name, table in encoded.items():
@@ -763,5 +913,7 @@ def write_tables(tables: dict[str, pd.DataFrame], output_directory: Path) -> dic
         persisted = pq.read_table(path)
         if persisted.schema != SCHEMAS[name] or persisted.num_rows != table.num_rows:
             raise AssertionError(f"Parquet round-trip failed for {name}.")
+
         output[name] = path
+
     return output

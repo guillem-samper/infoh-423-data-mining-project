@@ -78,6 +78,7 @@ def run_pipeline(configuration: Settings | None = None) -> dict:
         key_report["inconsistent_order_counts_by_field"].values()
     ):
         raise ValueError("Configured order IDs do not identify consistent baskets.")
+
     clean, cleaning_report = clean_customer_order_lines(raw)
     reference = pd.read_parquet(
         paths.product_reference_path,
@@ -108,6 +109,7 @@ def run_pipeline(configuration: Settings | None = None) -> dict:
         raise ValueError(
             "Discovery and validation must be nonempty and cover all baskets."
         )
+
     windows = make_windows(validation_start, validation_end)
     window_counts = {
         period: int((metadata.order_date.ge(start) & metadata.order_date.lt(end)).sum())
@@ -117,6 +119,7 @@ def run_pipeline(configuration: Settings | None = None) -> dict:
         count for period, count in window_counts.items() if period != "validation"
     ) != len(validation):
         raise AssertionError("Monthly baskets do not reconcile to pooled validation.")
+
     if any(count == 0 for count in window_counts.values()):
         raise ValueError("Each validation window must contain baskets.")
 
@@ -138,6 +141,7 @@ def run_pipeline(configuration: Settings | None = None) -> dict:
         )
         frames.append(rules)
         reports.append(report)
+
     rules = pd.concat(frames, ignore_index=True)
     temporal = evaluate_rule_windows(
         rules,
@@ -152,6 +156,7 @@ def run_pipeline(configuration: Settings | None = None) -> dict:
     )
     if len(temporal) != len(rules) * len(windows):
         raise AssertionError("Frozen rule/window counts do not reconcile.")
+
     for period, count in window_counts.items():
         if (
             not temporal.loc[temporal.period.eq(period), "transaction_count"]
@@ -159,6 +164,7 @@ def run_pipeline(configuration: Settings | None = None) -> dict:
             .all()
         ):
             raise AssertionError(f"Incorrect temporal denominator for {period}.")
+
     context, snapshot_audit = collect_item_snapshot_context(
         rules, reference, categories, paths.snapshot_path, windows
     )
