@@ -8,8 +8,9 @@
   rule; all items on a side must occur in the same basket.
 - **Training:** configured period in which candidate itemsets and rules are
   mined and ranked.
-- **Validation:** later configured period in which training rules are
-  recounted, optionally filtered by practical thresholds and tested.
+- **Validation:** configured period in which training rules are recounted,
+  optionally filtered by practical thresholds and tested. It may be before or
+  after training, but the two date ranges must not overlap.
 - **Joint count:** number of baskets containing every item on both rule sides.
 - **Support:** joint count divided by all baskets in the period.
 - **Confidence:** joint count divided by the number of antecedent baskets.

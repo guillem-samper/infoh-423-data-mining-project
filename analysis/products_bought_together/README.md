@@ -42,12 +42,19 @@ The only persistent analysis configuration is in `run.py`:
   exact support recounting and output privacy remain mandatory.
 - Missing-category imputation, snapshot history (`all` or `training`),
   EAN-label policy (`unique_mode` or `none`), snapshot scan batch size,
-  and ranking metrics with ascending/descending directions.
+  and ranking metrics with ascending/descending directions. Category
+  imputation fills missing main categories only when snapshots agree on
+  exactly one category for an EAN. `unique_mode` labels EANs with a unique
+  most-frequent nonempty snapshot name; ties and missing names are unlabeled.
+  `none` omits EAN product-name labels; other taxonomy labels are unchanged.
 
 The default snapshot history uses **all** observations, including validation
 dates. `training` restricts category and name observations to dates before
-the end of training. This reduces leakage but does not guarantee a
-point-in-time product reference.
+the end of training. This cutoff can reduce leakage when validation follows
+training, but it does not guarantee a point-in-time product reference. If
+validation precedes training, the training cutoff can include snapshots from
+the validation period; use of snapshot-derived taxonomy or labels is therefore
+not validation-time point-in-time.
 
 ## Output and interpretation
 
@@ -74,13 +81,15 @@ The schema and default row selection differ from the former
 `pbt_rules.parquet`: update downstream readers and rerun before treating an
 old file as current. Other legacy output files are not regenerated.
 
-## Tests and notebook
+## Tests and archived notebook
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s analysis\products_bought_together\tests -v
 ```
 
-The [notebook](products_bought_together.ipynb) runs the same pipeline in a
-temporary output directory. Do not save or share executed confidential
-output. See the [glossary](glossary.md) and
+The [earlier analysis notebook](../../knowledge/products_bought_together.ipynb)
+documents the former multi-phase workflow and depends on modules and APIs not
+included in the current standalone analysis. It is not a runnable guide to this
+pipeline; use the runner above for the current workflow. See the
+[glossary](glossary.md) and
 [historical report](../../documentation/5.products_bought_together.md).
