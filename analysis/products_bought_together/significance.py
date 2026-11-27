@@ -1,8 +1,8 @@
-"""Test frozen rule partitions against positive basket-level independence.
+"""Evaluate whether selected rule partitions associate in validation baskets.
 
-Functions:
-    evaluate_significance(rules, windows, alpha, scope, start, end, ...)
-        -> (DataFrame, DataFrame)
+The module collapses reverse directions into unique unordered hypotheses,
+performs one-sided Fisher exact tests, and optionally adjusts the family of
+p-values with the Benjamini-Yekutieli procedure.
 """
 
 import json
@@ -34,9 +34,6 @@ AUDIT_COLUMNS = [
     "evaluation_scope",
     "evaluation_start",
     "evaluation_end_exclusive",
-    "freeze_manifest_sha256",
-    "evaluation_orders_sha256",
-    "untouched_attested",
 ]
 
 
@@ -52,24 +49,22 @@ def evaluate_significance(
     scope: str,
     start: str,
     end: str,
-    freeze_manifest_sha256: str | None = None,
-    evaluation_orders_sha256: str | None = None,
+    use_by: bool,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Evaluate each unique partition and map results to selected directions.
 
-    Pooled windows must contain exactly one row per frozen rule. Reverse
+    Pooled windows must contain exactly one row per training rule. Reverse
     directions share one unordered partition hypothesis. Degenerate margins
     remain in the family with a correction input of one.
 
     Args:
-        rules: Frozen directional rules with tuple-valued sides.
+        rules: Training directional rules with tuple-valued sides.
         windows: Pooled and monthly rule metrics, including pooled counts.
         alpha: Significance threshold in the open interval ``(0, 1)``.
-        scope: Either ``exploratory`` or ``future_holdout``.
+        scope: Must be ``exploratory``.
         start: Inclusive evaluation start date.
         end: Exclusive evaluation end date.
-        freeze_manifest_sha256: Required freeze provenance hash for holdouts.
-        evaluation_orders_sha256: Required source-order hash for holdouts.
+        use_by: Whether to correct the complete family with Benjamini-Yekutieli.
 
     Returns:
         The hypothesis audit DataFrame and a rule-to-hypothesis mapping.
@@ -80,13 +75,8 @@ def evaluate_significance(
     if not 0 < alpha < 1:
         raise ValueError("Significance alpha must be between zero and one.")
 
-    if scope not in {"exploratory", "future_holdout"}:
+    if scope != "exploratory":
         raise ValueError("Unsupported significance evaluation scope.")
-
-    if scope == "future_holdout" and (
-        not freeze_manifest_sha256 or not evaluation_orders_sha256
-    ):
-        raise ValueError("Future holdout evidence requires provenance hashes.")
 
     pooled = windows.loc[windows.period.eq("validation")].copy()
     if pooled.rule_id.duplicated().any():
@@ -94,104 +84,165 @@ def evaluate_significance(
 
     window_rows = pooled.set_index("rule_id").to_dict("index")
     hypotheses = {}
-    links = []
-    seen = set()
+    rule_hypothesis_links = []
+    seen_rule_ids = set()
     for rule in rules.itertuples(index=False):
-        a, b = tuple(rule.antecedent), tuple(rule.consequent)
-        if not a or not b or set(a) & set(b):
+        antecedent = tuple(rule.antecedent)
+        consequent = tuple(rule.consequent)
+        if (
+            not antecedent
+            or not consequent
+            or set(antecedent) & set(consequent)
+        ):
             raise ValueError("Rule sides must be nonempty and disjoint.")
 
-        a, b = tuple(sorted(a)), tuple(sorted(b))
-        rule_id = make_rule_id(rule.taxonomy_level, a, b)
-        if rule_id in seen or rule_id not in window_rows:
-            raise ValueError("Frozen rules and pooled evidence do not match.")
+        antecedent = tuple(sorted(antecedent))
+        consequent = tuple(sorted(consequent))
+        rule_id = make_rule_id(rule.taxonomy_level, antecedent, consequent)
+        if rule_id in seen_rule_ids or rule_id not in window_rows:
+            raise ValueError("Training rules and pooled evidence do not match.")
 
-        seen.add(rule_id)
+        seen_rule_ids.add(rule_id)
         row = window_rows[rule_id]
-        n, ac, bc, joint = (
-            int(row["transaction_count"]),
-            int(row["antecedent_count"]),
-            int(row["consequent_count"]),
-            int(row["joint_count"]),
-        )
+        transaction_count = int(row["transaction_count"])
+        antecedent_count = int(row["antecedent_count"])
+        consequent_count = int(row["consequent_count"])
+        joint_count = int(row["joint_count"])
         if (
-            n <= 0
-            or not 0 <= joint <= min(ac, bc)
-            or ac > n
-            or bc > n
-            or n - ac - bc + joint < 0
+            transaction_count <= 0
+            or not 0
+            <= joint_count
+            <= min(antecedent_count, consequent_count)
+            or antecedent_count > transaction_count
+            or consequent_count > transaction_count
+            or transaction_count
+            - antecedent_count
+            - consequent_count
+            + joint_count
+            < 0
         ):
             raise ValueError("Invalid contingency table counts.")
 
-        if b < a:
-            a, b, ac, bc = b, a, bc, ac
+        if consequent < antecedent:
+            antecedent, consequent = consequent, antecedent
+            antecedent_count, consequent_count = (
+                consequent_count,
+                antecedent_count,
+            )
 
-        hypothesis_id = make_rule_id(rule.taxonomy_level, a, b)
-        data = (n, ac, bc, joint)
-        if hypothesis_id in hypotheses and hypotheses[hypothesis_id]["counts"] != data:
+        hypothesis_id = make_rule_id(
+            rule.taxonomy_level, antecedent, consequent
+        )
+        counts = (
+            transaction_count,
+            antecedent_count,
+            consequent_count,
+            joint_count,
+        )
+        if (
+            hypothesis_id in hypotheses
+            and hypotheses[hypothesis_id]["counts"] != counts
+        ):
             raise ValueError("Reverse directions have inconsistent counts.")
 
         hypotheses[hypothesis_id] = {
-            "counts": data,
+            "counts": counts,
             "level": rule.taxonomy_level,
-            "a": a,
-            "b": b,
+            "antecedent": antecedent,
+            "consequent": consequent,
         }
-        links.append((rule_id, hypothesis_id))
+        rule_hypothesis_links.append((rule_id, hypothesis_id))
 
-    if seen != set(window_rows):
-        raise ValueError("Frozen rules and pooled evidence do not match.")
+    if seen_rule_ids != set(window_rows):
+        raise ValueError("Training rules and pooled evidence do not match.")
 
-    records, correction_values = [], []
+    hypothesis_records = []
+    correction_values = []
     for hypothesis_id, entry in sorted(hypotheses.items()):
-        n, ac, bc, joint = entry["counts"]
+        (
+            transaction_count,
+            antecedent_count,
+            consequent_count,
+            joint_count,
+        ) = entry["counts"]
         # Fisher's test requires non-degenerate row and column margins.
-        testable = 0 < ac < n and 0 < bc < n
-        p = None
+        testable = (
+            0 < antecedent_count < transaction_count
+            and 0 < consequent_count < transaction_count
+        )
+        raw_p_value = None
         if testable:
-            table = [[joint, ac - joint], [bc - joint, n - ac - bc + joint]]
-            p = float(fisher_exact(table, alternative="greater").pvalue)
+            contingency_table = [
+                [
+                    joint_count,
+                    antecedent_count - joint_count,
+                ],
+                [
+                    consequent_count - joint_count,
+                    transaction_count
+                    - antecedent_count
+                    - consequent_count
+                    + joint_count,
+                ],
+            ]
+            raw_p_value = float(
+                fisher_exact(contingency_table, alternative="greater").pvalue
+            )
         # Retain untestable hypotheses in the declared family conservatively.
-        correction_values.append(p if p is not None else 1.0)
-        records.append(
+        correction_values.append(
+            raw_p_value if raw_p_value is not None else 1.0
+        )
+        hypothesis_records.append(
             {
                 "hypothesis_id": hypothesis_id,
                 "taxonomy_level": entry["level"],
-                "itemset_length": len(entry["a"]) + len(entry["b"]),
+                "itemset_length": len(entry["antecedent"])
+                + len(entry["consequent"]),
                 "side_a": json.dumps(
-                    entry["a"], ensure_ascii=False, separators=(",", ":")
+                    entry["antecedent"],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
                 ),
                 "side_b": json.dumps(
-                    entry["b"], ensure_ascii=False, separators=(",", ":")
+                    entry["consequent"],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
                 ),
-                "transaction_count": n,
-                "side_a_count": ac,
-                "side_b_count": bc,
-                "joint_count": joint,
+                "transaction_count": transaction_count,
+                "side_a_count": antecedent_count,
+                "side_b_count": consequent_count,
+                "joint_count": joint_count,
                 "testability": "testable" if testable else "degenerate_margin",
-                "raw_p_value": p,
+                "raw_p_value": raw_p_value,
                 "family_size": len(hypotheses),
                 "alpha": alpha,
                 "test": "fisher_exact_greater",
-                "correction": "benjamini_yekutieli",
+                "correction": "benjamini_yekutieli" if use_by else None,
                 "evaluation_scope": scope,
                 "evaluation_start": start,
                 "evaluation_end_exclusive": end,
-                "freeze_manifest_sha256": freeze_manifest_sha256,
-                "evaluation_orders_sha256": evaluation_orders_sha256,
-                "untouched_attested": scope == "future_holdout",
             }
         )
 
     adjusted = (
         false_discovery_control(correction_values, method="by")
-        if correction_values
+        if correction_values and use_by
         else []
     )
-    for record, q in zip(records, adjusted):
-        record["adjusted_p_value"] = float(q)
-        record["significant"] = record["testability"] == "testable" and q <= alpha
+    for index, record in enumerate(hypothesis_records):
+        adjusted_p_value = float(adjusted[index]) if use_by else None
+        record["adjusted_p_value"] = adjusted_p_value
+        p_value_for_decision = (
+            adjusted_p_value if use_by else record["raw_p_value"]
+        )
+        record["significant"] = (
+            p_value_for_decision is not None
+            and record["testability"] == "testable"
+            and p_value_for_decision <= alpha
+        )
 
-    audit = pd.DataFrame(records, columns=AUDIT_COLUMNS)
-    link_frame = pd.DataFrame(links, columns=["rule_id", "hypothesis_id"])
+    audit = pd.DataFrame(hypothesis_records, columns=AUDIT_COLUMNS)
+    link_frame = pd.DataFrame(
+        rule_hypothesis_links, columns=["rule_id", "hypothesis_id"]
+    )
     return audit, link_frame

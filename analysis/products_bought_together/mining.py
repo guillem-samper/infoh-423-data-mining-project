@@ -1,23 +1,14 @@
-"""Discover directional rules for two- through four-item combinations.
+"""Build sparse basket representations and mine directional association rules.
 
-Functions:
-    build_presence_matrix(items, metadata, item_column, minimum_frequency=1)
-        -> (csc_matrix, list[str])
-    count_candidate_sets(matrix, names, candidates) -> dict
-    derive_rules(supports, transaction_count, level, min_count, min_confidence,
-        min_lift) -> (DataFrame, DataFrame)
-    mine_level(level, item_column, items, metadata, min_count, min_confidence,
-        min_lift, max_itemset_length=4) -> (DataFrame, dict)
+The module creates one Boolean presence matrix per taxonomy, mines frequent
+itemsets, verifies their counts, and derives ranked directional rules.
 """
 
-import gc
 import math
-import time
 from itertools import combinations
 
 import numpy as np
 import pandas as pd
-import psutil
 from mlxtend.frequent_patterns import fpgrowth
 from scipy.sparse import coo_matrix, csc_matrix
 
@@ -159,19 +150,23 @@ def derive_rules(
     transaction_count: int,
     level: str,
     min_count: int,
-    min_confidence: float,
-    min_lift: float,
+    min_confidence: float | None,
+    min_lift: float | None,
+    itemset_lengths: tuple[int, ...],
+    ranking: tuple[tuple[str, bool], ...],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Generate, filter and rank directional rules from frequent subset counts.
 
     Args:
         supports: Sorted item tuples mapped to their exact basket counts,
             including the subsets needed to evaluate each rule side.
-        transaction_count: Positive number of baskets in the discovery period.
+        transaction_count: Positive number of baskets in the training period.
         level: Taxonomy-level label attached to each rule.
         min_count: Inclusive minimum joint basket count.
         min_confidence: Inclusive minimum confidence.
         min_lift: Exclusive minimum lift.
+        itemset_lengths: Itemset lengths to include in the output.
+        ranking: Ordered metric names and sort directions.
 
     Returns:
         A tuple of all candidate rules and the filtered, ranked rules. Both
@@ -184,14 +179,24 @@ def derive_rules(
     if transaction_count <= 0 or min_count < 1:
         raise ValueError("A positive transaction count and minimum count are required.")
 
-    if not 0 <= min_confidence <= 1 or min_lift < 0:
+    if (min_confidence is not None and not 0 <= min_confidence <= 1) or (
+        min_lift is not None and min_lift < 0
+    ):
         raise ValueError("Invalid confidence or lift threshold.")
 
     rows = []
     # Keep pair traversal order for historical tie ranks; longer rules use
     # explicit item-side ordering to make ties reproducible.
-    pair_itemsets = [itemset for itemset in supports if len(itemset) == 2]
-    longer_itemsets = sorted(itemset for itemset in supports if len(itemset) in (3, 4))
+    pair_itemsets = [
+        itemset
+        for itemset in supports
+        if len(itemset) == 2 and 2 in itemset_lengths
+    ]
+    longer_itemsets = sorted(
+        itemset
+        for itemset in supports
+        if len(itemset) in itemset_lengths and len(itemset) > 2
+    )
     for itemset in pair_itemsets + longer_itemsets:
         joint = supports[itemset]
         for size in range(1, len(itemset)):
@@ -238,27 +243,20 @@ def derive_rules(
     if all_rules.empty:
         return all_rules, all_rules.copy()
 
-    selected = all_rules.loc[
-        all_rules["joint_count"].ge(min_count)
-        & all_rules["confidence"].ge(min_confidence)
-        & all_rules["lift"].gt(min_lift)
-    ]
+    mask = all_rules["joint_count"].ge(min_count)
+    if min_confidence is not None:
+        mask &= all_rules["confidence"].ge(min_confidence)
+    if min_lift is not None:
+        mask &= all_rules["lift"].gt(min_lift)
+    selected = all_rules.loc[mask]
     pairs = selected.loc[selected["itemset_length"].eq(2)].sort_values(
-        ["leverage", "joint_count", "lift", "confidence"],
-        ascending=False,
+        [key for key, _ in ranking],
+        ascending=[ascending for _, ascending in ranking],
         kind="stable",
     )
     longer = selected.loc[selected["itemset_length"].gt(2)].sort_values(
-        [
-            "itemset_length",
-            "leverage",
-            "joint_count",
-            "lift",
-            "confidence",
-            "antecedent",
-            "consequent",
-        ],
-        ascending=[True, False, False, False, False, True, True],
+        ["itemset_length"] + [key for key, _ in ranking] + ["antecedent", "consequent"],
+        ascending=[True] + [ascending for _, ascending in ranking] + [True, True],
         kind="stable",
     )
     selected = pd.concat([pairs, longer], ignore_index=True)
@@ -271,9 +269,11 @@ def mine_level(
     items: pd.DataFrame,
     metadata: pd.DataFrame,
     min_count: int,
-    min_confidence: float,
-    min_lift: float,
-    max_itemset_length: int = 4,
+    min_confidence: float | None,
+    min_lift: float | None,
+    max_itemset_length: int,
+    itemset_lengths: tuple[int, ...],
+    ranking: tuple[tuple[str, bool], ...],
 ) -> tuple[pd.DataFrame, dict]:
     """Mine one taxonomy level and independently verify frequent itemsets.
 
@@ -281,27 +281,26 @@ def mine_level(
         level: Taxonomy label assigned to rules and report fields.
         item_column: Item identifier column in ``items``.
         items: Basket-item rows, potentially including unmapped items.
-        metadata: Discovery basket metadata defining the full denominator.
-        min_count: Inclusive minimum discovery joint count.
+        metadata: Training basket metadata defining the full denominator.
+        min_count: Inclusive minimum training joint count.
         min_confidence: Inclusive minimum rule confidence.
         min_lift: Exclusive minimum rule lift.
-        max_itemset_length: Maximum itemset length; currently required to be 4.
+        max_itemset_length: Maximum itemset length, from 2 through 4.
+        itemset_lengths: Itemset sizes included in the output rules.
+        ranking: Ordered metric names and sort directions.
 
     Returns:
-        A tuple containing filtered rules and a per-length mining, sensitivity
-        and resource report.
+        A tuple containing filtered rules and a concise mining report.
 
     Raises:
         ValueError: If the basket universe or configured thresholds are invalid.
         AssertionError: If mined supports disagree with exact recounts.
     """
-    started = time.perf_counter()
-    before = psutil.virtual_memory().available
     if metadata.empty or min_count < 1:
-        raise ValueError("Discovery requires baskets and a positive minimum count.")
+        raise ValueError("Training requires baskets and a positive minimum count.")
 
-    if max_itemset_length != 4:
-        raise ValueError("This analysis requires an itemset maximum length of four.")
+    if max_itemset_length not in (2, 3, 4):
+        raise ValueError("Maximum itemset length must be 2, 3 or 4.")
 
     matrix, names = build_presence_matrix(items, metadata, item_column, min_count)
     support_counts = {}
@@ -338,63 +337,12 @@ def mine_level(
         raise AssertionError(f"Direct support recount disagrees for {level}.")
 
     all_rules, selected = derive_rules(
-        support_counts, len(metadata), level, min_count, min_confidence, min_lift
+        support_counts, len(metadata), level, min_count, min_confidence, min_lift,
+        itemset_lengths, ranking,
     )
-    length_reports = {}
-    for length in (2, 3, 4):
-        candidates = all_rules.loc[all_rules["itemset_length"].eq(length)]
-        passing = selected.loc[selected["itemset_length"].eq(length)]
-        positive = candidates.loc[candidates["lift"].gt(min_lift)]
-        # Lower count floors cannot be evaluated from itemsets mined at a
-        # higher floor, so report those sensitivity values as unavailable.
-        sensitivity = {
-            f"count_{count}_confidence_{confidence:g}": (
-                int(
-                    (
-                        positive["joint_count"].ge(count)
-                        & positive["confidence"].ge(confidence)
-                    ).sum()
-                )
-                if count >= min_count
-                else None
-            )
-            for count, confidence in (
-                (min_count, min_confidence),
-                (100, min_confidence),
-                (min_count, 0.05),
-                (min_count, 0.20),
-            )
-        }
-        length_reports[str(length)] = {
-            "frequent_itemsets": sum(len(key) == length for key in support_counts),
-            "splits_before_filtering": len(candidates),
-            "rules_after_filtering": len(passing),
-            "distinct_itemsets_with_passing_rule": len(
-                {
-                    tuple(sorted(row.antecedent + row.consequent))
-                    for row in passing.itertuples()
-                }
-            ),
-            "median_lift": float(passing["lift"].median())
-            if not passing.empty
-            else None,
-            "sensitivity": sensitivity,
-        }
-
-    report = {
+    return selected, {
         "taxonomy_level": level,
-        "discovery_baskets": len(metadata),
-        "eligible_items": len(names),
-        "matrix_presences": int(matrix.nnz),
-        "all_frequent_subsets_directly_recounted": len(support_counts),
-        "by_length": length_reports,
-        "runtime_seconds": round(time.perf_counter() - started, 3),
-        "available_memory_before_gib": round(before / 1024**3, 3),
-        "available_memory_after_gib": round(
-            psutil.virtual_memory().available / 1024**3, 3
-        ),
-        "process_memory_mib": round(psutil.Process().memory_info().rss / 1024**2, 1),
+        "training_baskets": len(metadata),
+        "candidate_rules": len(all_rules),
+        "training_rules": len(selected),
     }
-    del matrix, direct_counts, support_counts, all_rules
-    gc.collect()
-    return selected, report

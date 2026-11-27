@@ -1,8 +1,11 @@
-"""Generate unified association outputs from configured raw inputs.
+"""Coordinate input loading, rule mining, validation, and output creation.
 
-Functions:
-    run_pipeline(configuration=None) -> dict
+The pipeline keeps the execution order in one place: it prepares eligible
+baskets, mines rules using training baskets, scores them on validation baskets,
+and writes the single configured aggregate output.
 """
+
+from pathlib import Path
 
 import pandas as pd
 
@@ -10,29 +13,23 @@ from analysis.products_bought_together.baskets import (
     build_order_baskets,
     clean_customer_order_lines,
     load_snapshot_category_pairs,
+    normalize_calendar_day,
     validate_order_key_metadata,
 )
 from analysis.products_bought_together.mining import mine_level
 from analysis.products_bought_together.outputs import (
-    build_tables,
+    OUTPUT_NAME,
+    build_rules,
     load_product_display_labels,
-    write_tables,
+    write_rules,
 )
-from analysis.products_bought_together.temporal import (
-    collect_item_snapshot_context,
-    evaluate_rule_windows,
-    make_windows,
-)
-from analysis.products_bought_together.profiling import (
-    build_taxonomy_baskets,
-    summarize_taxonomy_profile,
-)
-from src.dagster_data_mining.load_config import Settings, settings
+from analysis.products_bought_together.temporal import evaluate_rule_windows
 
 
 # ---------------------------------------------------------------------------
-# Input contract and pipeline orchestration
+# Input fields and taxonomy configuration
 # ---------------------------------------------------------------------------
+
 
 ORDER_INPUT_COLUMNS = [
     "order_id",
@@ -55,146 +52,119 @@ TAXONOMY_LEVELS = {
 }
 
 
-def run_pipeline(configuration: Settings | None = None) -> dict:
-    """Run discovery, frozen temporal checks and privacy-safe exports.
+def run_pipeline(config, output_directory: Path) -> dict:
+    """Run the full analysis and write its aggregate rules table.
 
     Args:
-        configuration: Settings with raw input paths, output path and analysis
-            options; defaults to the application's configured settings.
+        config: Validated settings for inputs, periods, thresholds, and output.
+        output_directory: Directory where the completed rules table is written.
 
     Returns:
-        An aggregate report of cleaning, basket counts, mining and output rows.
+        A report containing input, basket, mining, and output counts.
 
     Raises:
-        ValueError: If basket IDs, periods or source data violate requirements.
-        AssertionError: If window counts or computed denominators do not reconcile.
-        OSError: If an input or output operation fails.
+        ValueError: If selected orders or analysis periods are invalid.
+        FileNotFoundError: If a configured Parquet input is unavailable.
     """
-    config = configuration or settings
-    paths, options = config.paths, config.products_bought_together
-    raw = pd.read_parquet(paths.customer_path, columns=ORDER_INPUT_COLUMNS)
-    key_report = validate_order_key_metadata(raw)
-    if key_report["raw_rows_with_missing_order_id"] or any(
-        key_report["inconsistent_order_counts_by_field"].values()
-    ):
-        raise ValueError("Configured order IDs do not identify consistent baskets.")
-
-    clean, cleaning_report = clean_customer_order_lines(raw)
+    raw = pd.read_parquet(config.customer_path, columns=ORDER_INPUT_COLUMNS)
+    order_dates = normalize_calendar_day(raw["order_datetime"])
+    training_mask = order_dates.ge(pd.Timestamp(config.training_start)) & (
+        order_dates.lt(pd.Timestamp(config.training_end_exclusive))
+    )
+    validation_mask = order_dates.ge(pd.Timestamp(config.validation_start)) & (
+        order_dates.lt(pd.Timestamp(config.validation_end_exclusive))
+    )
+    selected_orders = raw.loc[training_mask | validation_mask]
+    key_report = validate_order_key_metadata(selected_orders)
+    if key_report["raw_rows_with_missing_order_id"]:
+        raise ValueError("Selected order rows have missing order IDs.")
+    eligible_lines, cleaning_report = clean_customer_order_lines(
+        selected_orders,
+        filter_dlc_expiry=config.filter_dlc_expiry,
+        filter_ddm_expiry=config.filter_ddm_expiry,
+        ddm_grace_days=config.ddm_grace_days,
+        filter_discounted_price=config.filter_discounted_price,
+        filter_positive_quantity=config.filter_positive_quantity,
+    )
     reference = pd.read_parquet(
-        paths.product_reference_path,
+        config.product_reference_path,
         columns=["ean_code", "product_concept", "main_category"],
     )
-    categories = load_snapshot_category_pairs(
-        paths.snapshot_path, options.snapshot_category_batch_size
+    snapshot_cutoff = (
+        config.training_end_exclusive
+        if config.snapshot_history == "training"
+        else None
     )
-    metadata, items, basket_report = build_order_baskets(clean, reference, categories)
-    # The configured half-open discovery and validation periods must cover
-    # every eligible basket, including baskets without mapped taxonomy items.
-    discovery_start = pd.Timestamp(options.discovery_start)
-    validation_start = pd.Timestamp(options.validation_start)
-    validation_end = pd.Timestamp(options.validation_end_exclusive)
-    discovery = metadata.loc[
-        metadata.order_date.ge(discovery_start)
-        & metadata.order_date.lt(validation_start)
+    categories = (
+        load_snapshot_category_pairs(
+            config.snapshot_path,
+            config.snapshot_batch_size,
+            end_exclusive=snapshot_cutoff,
+        )
+        if config.impute_categories
+        else pd.DataFrame(columns=["ean_code", "category"])
+    )
+    metadata, items, basket_report = build_order_baskets(
+        eligible_lines, reference, categories
+    )
+    training = metadata.loc[
+        metadata["order_date"].ge(pd.Timestamp(config.training_start))
+        & metadata["order_date"].lt(pd.Timestamp(config.training_end_exclusive))
     ]
     validation = metadata.loc[
-        metadata.order_date.ge(validation_start)
-        & metadata.order_date.lt(validation_end)
+        metadata["order_date"].ge(pd.Timestamp(config.validation_start))
+        & metadata["order_date"].lt(pd.Timestamp(config.validation_end_exclusive))
     ]
-    if (
-        discovery.empty
-        or validation.empty
-        or len(discovery) + len(validation) != len(metadata)
-    ):
-        raise ValueError(
-            "Discovery and validation must be nonempty and cover all baskets."
-        )
-
-    windows = make_windows(validation_start, validation_end)
-    window_counts = {
-        period: int((metadata.order_date.ge(start) & metadata.order_date.lt(end)).sum())
-        for period, (start, end) in windows.items()
-    }
-    if sum(
-        count for period, count in window_counts.items() if period != "validation"
-    ) != len(validation):
-        raise AssertionError("Monthly baskets do not reconcile to pooled validation.")
-
-    if any(count == 0 for count in window_counts.values()):
-        raise ValueError("Each validation window must contain baskets.")
-
-    # Freeze discovery rules before evaluating later windows and context.
-    frames, reports, profiles = [], [], {}
-    discovery_items = items.loc[items.order_id.isin(discovery.order_id)]
-    for level, column in TAXONOMY_LEVELS.items():
-        profile, _, _ = build_taxonomy_baskets(discovery_items, column)
-        profiles[level] = summarize_taxonomy_profile(level, profile, len(discovery))
-        rules, report = mine_level(
+    if training.empty or validation.empty:
+        raise ValueError("Training and validation must each contain eligible baskets.")
+    count_floor = config.minimum_joint_count if config.use_joint_count else 1
+    confidence = config.minimum_confidence if config.use_confidence else None
+    lift = config.minimum_lift if config.use_lift else None
+    rule_frames = []
+    mining_reports = []
+    for level in config.taxonomy_levels:
+        level_rules, level_report = mine_level(
             level,
-            column,
+            TAXONOMY_LEVELS[level],
             items,
-            discovery,
-            options.minimum_joint_count,
-            options.minimum_confidence,
-            options.minimum_lift,
-            options.maximum_itemset_length,
+            training,
+            count_floor,
+            confidence,
+            lift,
+            max(config.itemset_lengths),
+            config.itemset_lengths,
+            config.ranking,
         )
-        frames.append(rules)
-        reports.append(report)
-
-    rules = pd.concat(frames, ignore_index=True)
-    temporal = evaluate_rule_windows(
+        rule_frames.append(level_rules)
+        mining_reports.append(level_report)
+    rules = pd.concat(rule_frames, ignore_index=True)
+    windows = evaluate_rule_windows(
         rules,
         items,
-        metadata,
+        validation,
         TAXONOMY_LEVELS,
-        windows,
-        len(discovery),
-        options.minimum_joint_count,
-        options.minimum_confidence,
-        options.minimum_lift,
+        len(training),
+        config.minimum_joint_count if config.use_joint_count else None,
+        confidence,
+        lift,
     )
-    if len(temporal) != len(rules) * len(windows):
-        raise AssertionError("Frozen rule/window counts do not reconcile.")
-
-    for period, count in window_counts.items():
-        if (
-            not temporal.loc[temporal.period.eq(period), "transaction_count"]
-            .eq(count)
-            .all()
-        ):
-            raise AssertionError(f"Incorrect temporal denominator for {period}.")
-
-    context, snapshot_audit = collect_item_snapshot_context(
-        rules, reference, categories, paths.snapshot_path, windows
+    labels = (
+        load_product_display_labels(
+            config.snapshot_path, config.snapshot_batch_size, snapshot_cutoff
+        )
+        if config.label_policy == "unique_mode"
+        else {}
     )
-    labels, label_report = load_product_display_labels(
-        paths.snapshot_path,
-        options.snapshot_category_batch_size,
-        expected_eans=set(reference.ean_code.dropna().unique()),
-    )
-    tables = build_tables(
-        rules,
-        temporal,
-        reports,
-        context,
-        snapshot_audit,
-        labels,
-        label_report,
-        profiles,
-        window_counts,
-        options,
-    )
-    output_paths = write_tables(tables, paths.output_processed_tables)
+    result = build_rules(rules, windows, labels, config)
+    write_rules(result, output_directory / OUTPUT_NAME)
     return {
         "source_order_lines": len(raw),
+        "unparseable_order_dates": int(order_dates.isna().sum()),
+        "selected_order_lines": len(selected_orders),
         "eligible_order_lines": cleaning_report["eligible_order_lines"],
         "eligible_baskets": basket_report["eligible_orders"],
-        "window_baskets": window_counts,
-        "mining_reports": reports,
-        "product_label_report": label_report,
-        "taxonomy_comparison": tables["taxonomy_comparison"].to_dict(orient="records"),
-        "output_rows": {
-            output_paths[name].name: len(frame) for name, frame in tables.items()
-        },
+        "training_baskets": len(training),
+        "validation_baskets": len(validation),
+        "mining_reports": mining_reports,
+        "output_rows": len(result),
     }

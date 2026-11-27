@@ -1,13 +1,7 @@
-"""Verify order cleaning, taxonomy mapping and basket construction.
+"""Test order cleaning, taxonomy mapping, and basket construction.
 
-Methods (each accepts self and returns None):
-    BasketConstructionTests.setUp
-    BasketConstructionTests.test_builds_distinct_presence_and_validated_taxonomy_join
-    BasketConstructionTests.test_cleaning_filters_invalid_expiry_price_and_quantity
-    BasketConstructionTests.test_raw_order_key_rejects_conflicting_customer_metadata
-    BasketConstructionTests.test_rejects_nonunique_catalog_and_inconsistent_order_metadata
-    BasketConstructionTests.test_empty_input_keeps_empty_baskets_and_items
-    BasketConstructionTests.test_snapshot_category_pairs_are_deduplicated_in_batches
+Fixtures and tests cover eligibility filters, basket identity, taxonomy joins,
+category imputation, empty inputs, and batched snapshot reading.
 """
 
 import unittest
@@ -22,6 +16,7 @@ from analysis.products_bought_together.baskets import (
     load_snapshot_category_pairs,
     validate_order_key_metadata,
 )
+from analysis.products_bought_together.run import CONFIG
 
 
 # ---------------------------------------------------------------------------
@@ -37,6 +32,12 @@ class BasketConstructionTests(unittest.TestCase):
 
         Include duplicate product lines, an unmatched EAN and a missing
         category that can be imputed from snapshots.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         self.eligible_lines = pd.DataFrame(
             {
@@ -70,6 +71,12 @@ class BasketConstructionTests(unittest.TestCase):
 
         Repeated EAN quantities are summed, while an unmatched item remains
         present in the basket and is reported in the aggregate audit.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         metadata, items, coverage = build_order_baskets(
             self.eligible_lines,
@@ -97,6 +104,12 @@ class BasketConstructionTests(unittest.TestCase):
         """Exercise eligibility failures for expiry, price and quantity.
 
         Only the valid row survives, and each individual exclusion is counted.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         rows = [
             ("O1", "2025-01-02", "DLC", "2025-01-02", 1, 10, 5),
@@ -117,7 +130,14 @@ class BasketConstructionTests(unittest.TestCase):
                 "new_price",
             ],
         ).assign(ean_code="A", pick_up_date="2025-01-05")
-        eligible, exclusions = clean_customer_order_lines(lines)
+        eligible, exclusions = clean_customer_order_lines(
+            lines,
+            filter_dlc_expiry=CONFIG.filter_dlc_expiry,
+            filter_ddm_expiry=CONFIG.filter_ddm_expiry,
+            ddm_grace_days=CONFIG.ddm_grace_days,
+            filter_discounted_price=CONFIG.filter_discounted_price,
+            filter_positive_quantity=CONFIG.filter_positive_quantity,
+        )
         self.assertEqual(eligible["order_id"].tolist(), ["O1"])
         for field in (
             "expired_dlc_rows",
@@ -128,18 +148,50 @@ class BasketConstructionTests(unittest.TestCase):
             self.assertEqual(exclusions[field], 1)
 
     def test_raw_order_key_rejects_conflicting_customer_metadata(self):
-        """Reject a raw order identifier associated with different customers.
+        """Reject an order identifier associated with different customers.
 
         Conflicting metadata means the order key cannot safely identify a basket.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         lines = pd.DataFrame({"order_id": ["O1", "O1"], "user_id": ["U1", "U2"]})
         with self.assertRaisesRegex(ValueError, "metadata is inconsistent"):
             validate_order_key_metadata(lines)
 
+    def test_eligibility_policies_can_be_disabled(self):
+        """Allow valid rows through when optional business filters are off.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        lines = pd.DataFrame([{
+            "order_id": "O1", "ean_code": "A", "order_datetime": "2025-01-03",
+            "pick_up_date": "2025-01-03", "expiry_date": "2025-01-01",
+            "date_type": "DLC", "quantity": 0, "old_price": 10, "new_price": 10,
+        }])
+        eligible, _ = clean_customer_order_lines(
+            lines, filter_dlc_expiry=False, filter_ddm_expiry=False, ddm_grace_days=0,
+            filter_discounted_price=False, filter_positive_quantity=False,
+        )
+        self.assertEqual(len(eligible), 1)
+
     def test_rejects_nonunique_catalog_and_inconsistent_order_metadata(self):
         """Reject both ambiguous catalog EANs and conflicting order dates.
 
         Each invalid fixture must fail before producing basket outputs.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         duplicate_reference = pd.concat(
             [self.product_reference, self.product_reference.iloc[[0]]],
@@ -165,6 +217,12 @@ class BasketConstructionTests(unittest.TestCase):
         """Return empty baskets and zero eligible orders for empty input.
 
         Valid taxonomy data should not create baskets in the absence of lines.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         empty_lines = self.eligible_lines.iloc[0:0].copy()
         metadata, items, coverage = build_order_baskets(
@@ -180,6 +238,12 @@ class BasketConstructionTests(unittest.TestCase):
         """Deduplicate category observations across Parquet batches.
 
         Conflicting non-null categories remain distinct; null keys are excluded.
+
+        Args:
+            None.
+
+        Returns:
+            None.
         """
         with TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "snapshots.parquet"

@@ -1,4 +1,8 @@
-"""Verify unique hypothesis families and multiple-testing correction."""
+"""Test significance hypothesis grouping and p-value correction.
+
+The synthetic cases verify reverse-direction deduplication, degenerate
+contingency tables, Fisher exact values, and invalid input handling.
+"""
 
 import unittest
 
@@ -18,7 +22,14 @@ class SignificanceTests(unittest.TestCase):
     """Exercise partition deduplication, testability and adjusted p-values."""
 
     def test_global_family_deduplicates_reverse_and_keeps_untestable(self):
-        """Count reverse directions once and retain degenerate tests in the family."""
+        """Deduplicate reverse rules and retain untestable hypotheses.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         rules = pd.DataFrame(
             [
                 ("ean", ("A",), ("B",)),
@@ -56,6 +67,7 @@ class SignificanceTests(unittest.TestCase):
             "exploratory",
             "2026-03-01",
             "2026-09-01",
+            use_by=True,
         )
         self.assertEqual(len(audit), 3)
         self.assertTrue(audit.family_size.eq(3).all())
@@ -77,11 +89,18 @@ class SignificanceTests(unittest.TestCase):
         self.assertFalse(negative.significant)
 
     def test_empty_and_invalid_counts(self):
-        """Return empty schemas and reject impossible contingency counts."""
+        """Preserve empty output schemas and reject impossible input counts.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
         rules = pd.DataFrame(columns=["taxonomy_level", "antecedent", "consequent"])
         windows = pd.DataFrame(columns=["period", "rule_id"])
         audit, links = evaluate_significance(
-            rules, windows, 0.05, "exploratory", "a", "b"
+            rules, windows, 0.05, "exploratory", "a", "b", use_by=True
         )
         self.assertTrue(audit.empty)
         self.assertTrue(links.empty)
@@ -96,7 +115,7 @@ class SignificanceTests(unittest.TestCase):
             windows[column] = value
 
         with self.assertRaisesRegex(ValueError, "contingency"):
-            evaluate_significance(rules, windows, 0.05, "exploratory", "a", "b")
+            evaluate_significance(rules, windows, 0.05, "exploratory", "a", "b", use_by=True)
 
 
 if __name__ == "__main__":

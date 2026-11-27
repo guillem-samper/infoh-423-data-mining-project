@@ -1,13 +1,7 @@
-"""Clean order lines and construct validated, taxonomy-mapped baskets.
+"""Prepare eligible order lines and validated product baskets.
 
-Functions:
-    load_snapshot_category_pairs(snapshot_path, batch_size) -> DataFrame
-    normalize_calendar_day(values) -> Series
-    clean_customer_order_lines(order_lines) -> (DataFrame, dict)
-    prepare_product_taxonomy(product_reference, snapshot_categories) -> (DataFrame, dict)
-    build_order_baskets(eligible_lines, product_reference, snapshot_categories)
-        -> (DataFrame, DataFrame, dict)
-    validate_order_key_metadata(order_lines) -> dict
+This module normalizes dates, applies order-line eligibility rules, prepares
+product taxonomy mappings, and constructs one validated basket per order.
 """
 
 from pathlib import Path
@@ -29,6 +23,7 @@ def load_snapshot_category_pairs(
     Args:
         snapshot_path: Parquet file containing ``ean_code`` and ``category``.
         batch_size: Positive number of rows to read per batch.
+        end_exclusive: Optional date cutoff for snapshot observations.
 
     Returns:
         A sorted DataFrame of distinct EAN/category pairs.
@@ -92,7 +87,15 @@ def normalize_calendar_day(values: pd.Series) -> pd.Series:
     return parsed.dt.floor("D")
 
 
-def clean_customer_order_lines(order_lines: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+def clean_customer_order_lines(
+    order_lines: pd.DataFrame,
+    *,
+    filter_dlc_expiry: bool,
+    filter_ddm_expiry: bool,
+    ddm_grace_days: int,
+    filter_discounted_price: bool,
+    filter_positive_quantity: bool,
+) -> tuple[pd.DataFrame, dict]:
     """Apply order eligibility filters and summarize exclusions.
 
     Dates, order and EAN keys, expiry rules, prices and positive quantities are
@@ -101,6 +104,11 @@ def clean_customer_order_lines(order_lines: pd.DataFrame) -> tuple[pd.DataFrame,
 
     Args:
         order_lines: Raw order lines with the required key, date and price fields.
+        filter_dlc_expiry: Whether to exclude expired DLC products.
+        filter_ddm_expiry: Whether to exclude DDM products past their grace period.
+        ddm_grace_days: Number of days allowed after a DDM expiry date.
+        filter_discounted_price: Whether to require a positive discounted price.
+        filter_positive_quantity: Whether to require a positive quantity.
 
     Returns:
         A tuple of eligible lines and an aggregate exclusion-count dictionary.
@@ -140,15 +148,24 @@ def clean_customer_order_lines(order_lines: pd.DataFrame) -> tuple[pd.DataFrame,
     )
     valid_ddm = ~(
         date_type.eq("DDM")
-        & (cleaned["order_date"] > cleaned["expiry_date"] + pd.Timedelta(days=90))
+        & (
+            cleaned["order_date"]
+            > cleaned["expiry_date"] + pd.Timedelta(days=ddm_grace_days)
+        )
     )
     valid_price = cleaned["new_price"].gt(0) & cleaned["new_price"].lt(
         cleaned["old_price"]
     )
     valid_quantity = cleaned["quantity"].gt(0)
-    keep = (
-        valid_dates & valid_keys & valid_dlc & valid_ddm & valid_price & valid_quantity
-    )
+    keep = valid_dates & valid_keys
+    for enabled, mask in (
+        (filter_dlc_expiry, valid_dlc),
+        (filter_ddm_expiry, valid_ddm),
+        (filter_discounted_price, valid_price),
+        (filter_positive_quantity, valid_quantity),
+    ):
+        if enabled:
+            keep &= mask
 
     exclusions = {
         "input_order_lines": int(len(cleaned)),
@@ -217,7 +234,7 @@ def prepare_product_taxonomy(
     conflicting_eans = categories_per_ean[categories_per_ean.gt(1)].index
     fillable = taxonomy["main_category"].isna()
     taxonomy["main_category"] = taxonomy["main_category"].fillna(
-        taxonomy["ean_code"].map(category_lookup)
+        taxonomy["ean_code"].map(category_lookup).astype("string")
     )
     report = {
         "product_reference_rows": int(len(taxonomy)),
@@ -339,11 +356,6 @@ def build_order_baskets(
 
     if len(basket_metadata) != basket_items["order_id"].nunique():
         raise AssertionError("Basket metadata and basket-item order counts disagree.")
-
-    if not basket_items["quantity"].gt(0).all():
-        raise AssertionError(
-            "Basket item quantities must remain positive after aggregation."
-        )
 
     return basket_metadata, basket_items, coverage
 
