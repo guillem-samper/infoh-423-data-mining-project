@@ -28,6 +28,8 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
+from dagster_data_mining.load_config import settings
+
 try:
     from xgboost import XGBRegressor
 except ImportError:
@@ -88,6 +90,20 @@ def _resolve_column(
     candidates: tuple[str, ...],
     label: str,
 ) -> str:
+    """Find a required input column, honoring an explicit choice first.
+
+    Args:
+        frame (pd.DataFrame): Table whose columns are inspected.
+        requested (str | None): Explicit column name, or None to auto-detect.
+        candidates (tuple[str, ...]): Candidate names checked in order.
+        label (str): Human-readable field name used in error messages.
+
+    Raises:
+        ValueError: If the requested or any candidate column is unavailable.
+
+    Returns:
+        str: Name of the resolved column.
+    """
     if requested is not None:
         if requested not in frame.columns:
             raise ValueError(
@@ -107,6 +123,16 @@ def _resolve_column(
 
 
 def _calendar_dates(values: pd.Series) -> pd.Series:
+    """Parse values as UTC timestamps and return timezone-naive calendar days.
+
+    Invalid values become ``NaT`` so callers can filter or audit them.
+
+    Args:
+        values (pd.Series): Values to parse as timestamps.
+
+    Returns:
+        pd.Series: Parsed timestamps converted to day precision.
+    """
     return (
         pd.to_datetime(values, errors="coerce", utc=True)
         .dt.tz_convert(None)
@@ -122,7 +148,31 @@ def prepare_order_lines(
     product_column: str | None = None,
     quantity_column: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Validate order lines and return a canonical, non-Dagster sales table."""
+    """Normalize order records and retain valid lines for sales forecasting.
+
+    Required columns are inferred from common names unless explicitly supplied.
+    Rows need a valid date, pickup point, product, and positive quantity. When
+    available, DLC/DDM expiry rules and strictly discounted positive prices
+    are also applied. The audit dictionary counts input, valid, and removed
+    rows and selected validation failures.
+
+    Args:
+        orders (pd.DataFrame): Raw customer-order records.
+        date_column (str | None, optional): Date column override. Defaults to None.
+        pickup_column (str | None, optional): Pickup-point column override.
+            Defaults to None.
+        product_column (str | None, optional): Product/EAN column override.
+            Defaults to None.
+        quantity_column (str | None, optional): Quantity column override.
+            Defaults to None.
+
+    Raises:
+        ValueError: If a required column cannot be resolved.
+
+    Returns:
+        tuple[pd.DataFrame, dict[str, int]]: Canonical valid order lines and
+        validation counts.
+    """
     date_col = _resolve_column(orders, date_column, DATE_COLUMNS, "order date")
     pickup_col = _resolve_column(orders, pickup_column, PICKUP_COLUMNS, "pickup point")
     product_col = _resolve_column(orders, product_column, PRODUCT_COLUMNS, "product")
@@ -182,6 +232,22 @@ def prepare_order_lines(
 def attach_taxonomy(
     daily_sales: pd.DataFrame, reference: pd.DataFrame | None
 ) -> pd.DataFrame:
+    """Add product concept and category columns to daily sales when available.
+
+    The reference table must map each product key to at most one distinct
+    taxonomy record; conflicting mappings are rejected rather than chosen
+    arbitrarily.
+
+    Args:
+        daily_sales (pd.DataFrame): Daily sales records containing ``ean_code``.
+        reference (pd.DataFrame | None): Product reference table, if available.
+
+    Raises:
+        ValueError: If the reference has conflicting taxonomy for an EAN.
+
+    Returns:
+        pd.DataFrame: Sales records with available taxonomy columns attached.
+    """
     if reference is None:
         return daily_sales
 
@@ -219,7 +285,19 @@ def attach_taxonomy(
 
 
 def make_discount_summary(lines: pd.DataFrame) -> pd.DataFrame:
-    """Describe prices on purchased lines; this is not a conversion estimate."""
+    """Summarize purchased order lines by discount band.
+
+    This describes observed purchases only; without impression/exposure data it
+    is not a conversion rate or an estimate of the causal effect of discounts.
+
+    Args:
+        lines (pd.DataFrame): Valid order lines, optionally with ``discount_pct``.
+
+    Returns:
+        pd.DataFrame: Discount bands with order-line counts, units sold, and
+        mean discount. Returns an empty, correctly shaped table if discounts
+        are unavailable.
+    """
     if "discount_pct" not in lines.columns:
         return pd.DataFrame(
             columns=[
@@ -248,7 +326,23 @@ def make_discount_summary(lines: pd.DataFrame) -> pd.DataFrame:
 
 
 def make_snapshot_sellthrough_summary(snapshots: pd.DataFrame) -> pd.DataFrame:
-    """Summarize sell-through by discount band using available stock as exposure."""
+    """Summarize stock-weighted sales by discount band from product snapshots.
+
+    Uses starting stock as the available quantity and includes valid product
+    days with positive starting stock, including days with no sales. This is a
+    descriptive comparison, not a causal discount analysis.
+
+    Args:
+        snapshots (pd.DataFrame): Daily inventory snapshots with stock,
+            price, date, and product columns.
+
+    Raises:
+        ValueError: If required snapshot columns are missing.
+
+    Returns:
+        pd.DataFrame: Discount-band counts, stock totals, sell-through rates,
+        mean product-day sell-through, and stockout share.
+    """
     required = {
         "snapshot_date",
         "ean_code",
@@ -350,7 +444,23 @@ def make_snapshot_sellthrough_summary(snapshots: pd.DataFrame) -> pd.DataFrame:
 def make_top_status_summary(
     snapshots: pd.DataFrame, product_top: pd.DataFrame
 ) -> pd.DataFrame:
-    """Compare observed stock sell-through for top-flagged and other products."""
+    """Compare observed stock sell-through for top and non-top products.
+
+    Snapshot rows are matched to ``is_top`` by calendar date and EAN. Conflicting
+    top flags for the same date/product are rejected. The result is descriptive:
+    it does not establish that product placement causes a change in sales.
+
+    Args:
+        snapshots (pd.DataFrame): Product-day stock and sales observations.
+        product_top (pd.DataFrame): Product-day records containing ``is_top``.
+
+    Raises:
+        ValueError: If required columns are absent or top flags conflict.
+
+    Returns:
+        pd.DataFrame: Product-day counts, starting stock, sold units, weighted
+        and unweighted sell-through, and stockout share grouped by top flag.
+    """
     snapshot_keys = {"snapshot_date", "ean_code"}
     top_keys = {"snapshot_date", "ean_code", "is_top"}
     missing_top = top_keys.difference(product_top.columns)
@@ -449,6 +559,19 @@ def make_top_status_summary(
 def aggregate_daily_sales(
     lines: pd.DataFrame, reference: pd.DataFrame | None
 ) -> pd.DataFrame:
+    """Aggregate valid order lines to daily pickup-point/EAN sales.
+
+    Adds mean discount when available and enriches the result with product
+    taxonomy when a reference table is supplied.
+
+    Args:
+        lines (pd.DataFrame): Canonical valid lines from ``prepare_order_lines``.
+        reference (pd.DataFrame | None): Optional product taxonomy table.
+
+    Returns:
+        pd.DataFrame: Sorted daily sales with units, line counts, optional
+        discount and taxonomy fields.
+    """
     aggregation: dict[str, tuple[str, str]] = {
         "units_sold": ("quantity", "sum"),
         "order_lines": ("quantity", "size"),
@@ -477,7 +600,28 @@ def build_daily_panel(
     max_rows: int = MAX_PANEL_ROWS,
     end_date: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Fill no-order days from each series' first sale through the data end."""
+    """Create a dense daily series for each requested group of dimensions.
+
+    Missing order dates are assigned zero sales from that group's first
+    observed sale through ``end_date``. The prospective row count is checked
+    before the panel is built to avoid unexpectedly large allocations.
+
+    Args:
+        daily_sales (pd.DataFrame): Aggregated rows with ``date``, dimensions,
+            and ``units_sold`` columns.
+        dimensions (list[str]): Columns that identify separate time series.
+        max_rows (int, optional): Maximum permitted dense panel rows.
+            Defaults to ``MAX_PANEL_ROWS``.
+        end_date (pd.Timestamp | None, optional): Inclusive panel end date.
+            Defaults to the latest date in the input.
+
+    Raises:
+        ValueError: If input is empty or the end date precedes observed data.
+        PanelSizeLimitError: If the estimated panel exceeds ``max_rows``.
+
+    Returns:
+        pd.DataFrame: Sorted daily panel with missing sales dates filled with 0.
+    """
     if daily_sales.empty:
         raise ValueError("No daily sales rows are available for this forecast level.")
 
@@ -522,7 +666,20 @@ def build_daily_panel(
 
 
 def add_time_features(panel: pd.DataFrame, dimensions: list[str]) -> pd.DataFrame:
-    """Create lagged features using only sales strictly before each date."""
+    """Add history and calendar predictors independently for each series.
+
+    Lag and rolling features are shifted by one day, so a row's features only
+    use sales observed before its target date. Calendar features include
+    weekday, weekend, month, and cyclical day-of-year values.
+
+    Args:
+        panel (pd.DataFrame): Dense panel with date, dimension, and sales fields.
+        dimensions (list[str]): Columns identifying each independent series.
+
+    Returns:
+        pd.DataFrame: Copy of the panel with lag, rolling, history, and calendar
+        feature columns; unavailable early-history features are filled with 0.
+    """
     result = panel.sort_values([*dimensions, "date"]).copy()
     groups = result.groupby(dimensions, sort=False, observed=True, dropna=False)[
         "units_sold"
@@ -551,6 +708,18 @@ def add_time_features(panel: pd.DataFrame, dimensions: list[str]) -> pd.DataFram
 def _xgboost_features(
     train: pd.DataFrame, other: pd.DataFrame, dimensions: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Select model features and align categorical dimensions for XGBoost.
+
+    Args:
+        train (pd.DataFrame): Training rows with numeric features and dimensions.
+        other (pd.DataFrame): Rows to transform with the same feature schema
+            (for example, test or next-day rows).
+        dimensions (list[str]): Categorical grouping columns to include.
+
+    Returns:
+        tuple[pd.DataFrame, pd.DataFrame]: Feature matrices for ``train`` and
+        ``other`` with matching categorical levels.
+    """
     train_features = train[list(NUMERIC_FEATURES)].reset_index(drop=True).copy()
     other_features = other[list(NUMERIC_FEATURES)].reset_index(drop=True).copy()
     for dimension in dimensions:
@@ -568,6 +737,19 @@ def _xgboost_features(
 
 
 def _metric_values(actual: pd.Series, predicted: pd.Series) -> dict[str, float]:
+    """Calculate regression errors for a set of actual/predicted quantities.
+
+    Bias is signed (prediction minus actual) and normalized by total absolute
+    actual sales. WAPE and bias are NaN when the actual total is zero.
+
+    Args:
+        actual (pd.Series): Observed quantities.
+        predicted (pd.Series): Corresponding predicted quantities.
+
+    Returns:
+        dict[str, float]: Mean absolute error (MAE), weighted absolute
+        percentage error (WAPE), and normalized signed bias.
+    """
     actual_values = actual.to_numpy(dtype="float64")
     predicted_values = predicted.to_numpy(dtype="float64")
     errors = predicted_values - actual_values
@@ -587,6 +769,17 @@ def _append_metrics(
     dimensions: list[str],
     grain: str,
 ) -> None:
+    """Append overall and per-pickup-point metrics for available models.
+
+    Negative predictions are clipped to zero before metric calculation.
+
+    Args:
+        metrics (list[dict[str, Any]]): Destination list for metric records.
+        predictions (pd.DataFrame): Test rows containing actuals and model
+            prediction columns.
+        dimensions (list[str]): Forecast grouping columns.
+        grain (str): Label identifying the forecast level.
+    """
     methods = [
         column
         for column in ("lag_7", "rolling_mean_28", "xgboost")
@@ -619,25 +812,22 @@ def _append_metrics(
 
 
 def _new_xgboost_model() -> Any:
+    """Construct the project's Poisson XGBoost regressor.
+
+    Raises:
+        RuntimeError: If the optional XGBoost dependency is not installed.
+
+    Returns:
+        XGBRegressor: Configured histogram-based regressor for nonnegative
+        sales counts.
+    """
     if XGBRegressor is None:
         raise RuntimeError(
             "XGBoost is not installed. Install it in the project environment "
             "to run the optional model comparison."
         )
-    return XGBRegressor(
-        objective="count:poisson",
-        eval_metric="mae",
-        n_estimators=400,
-        max_depth=6,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_lambda=1.0,
-        tree_method="hist",
-        enable_categorical=True,
-        random_state=42,
-        n_jobs=-1,
-    )
+    parameters = settings.model.xgboost_parameters.model_dump()
+    return XGBRegressor(**parameters)
 
 
 def _evaluate_level(
@@ -648,6 +838,31 @@ def _evaluate_level(
     holdout_days: int,
     require_xgboost: bool,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[dict[str, Any]]]:
+    """Evaluate one forecast level and generate its next-day predictions.
+
+    The test partition is the most recent portion of the series. Its length is
+    the smaller of ``holdout_days`` and the larger of seven days or 20% of the
+    available dates. Baseline and optional XGBoost predictions are scored on
+    that holdout; the next-day XGBoost forecast is fitted again using all
+    available history.
+
+    Args:
+        featured (pd.DataFrame): Daily panel with target and engineered features.
+        dimensions (list[str]): Columns identifying forecast series.
+        grain (str): Name of this aggregation level.
+        holdout_days (int): Maximum number of dates in the temporal holdout.
+        require_xgboost (bool): Whether absence of XGBoost should be an error.
+
+    Raises:
+        ValueError: If fewer than 28 dates are available or a valid temporal
+            train/test split cannot be formed.
+        RuntimeError: If XGBoost is required but unavailable.
+
+    Returns:
+        tuple[pd.DataFrame, pd.DataFrame, list[dict[str, Any]]]: Test
+        predictions with actuals, next-day baseline/model forecasts, and
+        overall/per-pickup-point metric records.
+    """
     end_date = featured["date"].max()
     distinct_days = featured["date"].nunique()
     if distinct_days < 28:
@@ -730,12 +945,55 @@ def run_analysis(
     max_panel_rows: int = MAX_PANEL_ROWS,
     product_top_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Run validation, aggregation, temporal evaluation, and output writing.
+
+    Reads customer orders and optional reference/snapshot inputs, evaluates
+    each available forecast level, and writes sales, metrics, predictions,
+    next-day forecasts, descriptive summaries, and an audit summary to
+    ``output_dir``. Forecast levels that exceed the panel size limit are
+    skipped and recorded in the run summary.
+
+    Args:
+        orders_path (Path): Parquet file containing customer-order lines.
+        reference_path (Path | None): Optional product taxonomy Parquet file.
+        snapshots_path (Path | None): Optional product inventory snapshots.
+        output_dir (Path): Directory for generated tables and summaries.
+        date_column (str | None, optional): Order-date column override.
+            Defaults to None.
+        pickup_column (str | None, optional): Pickup-point column override.
+            Defaults to None.
+        product_column (str | None, optional): Product/EAN column override.
+            Defaults to None.
+        quantity_column (str | None, optional): Quantity column override.
+            Defaults to None.
+        holdout_days (int, optional): Maximum holdout duration. Defaults to 56.
+        include_products (bool, optional): Whether to evaluate pickup-point/EAN
+            series. This can create a large panel. Defaults to False.
+        require_xgboost (bool, optional): Whether to fail if XGBoost is missing.
+            Defaults to False.
+        max_panel_rows (int, optional): Maximum dense panel size per level.
+            Defaults to 5_000_000.
+        product_top_path (Path | None, optional): Optional product-top Parquet
+            input for the top-status summary. Defaults to None.
+
+    Raises:
+        ValueError: If required input columns are missing or no valid order
+            lines remain.
+        RuntimeError: If no forecast levels can be evaluated or XGBoost is
+            required but unavailable.
+
+    Returns:
+        dict[str, Any]: Audit information including row counts, date range,
+        forecast levels, skipped levels, and XGBoost availability.
+    """
+    # Keep the optional taxonomy separate so forecasts can still run without it.
     orders = pd.read_parquet(orders_path)
     reference = (
         pd.read_parquet(reference_path)
         if reference_path is not None and reference_path.exists()
         else None
     )
+    # Validate once up front; all downstream summaries and forecasts use these lines.
     lines, audit = prepare_order_lines(
         orders,
         date_column=date_column,
@@ -754,6 +1012,7 @@ def run_analysis(
     make_discount_summary(lines).to_csv(
         output_dir / "discount_summary.csv", index=False
     )
+    # Snapshot summaries are descriptive side analyses, not features in the forecast.
     if snapshots_path is not None and snapshots_path.exists():
         snapshot_columns = [
             "snapshot_date",
@@ -790,6 +1049,7 @@ def run_analysis(
                 output_dir / "top_status_summary.csv", index=False
             )
 
+    # Evaluate aggregate levels by default; product-level series are opt-in due to size.
     scopes: list[tuple[str, list[str]]] = [("pickup_point", ["pickup_point"])]
     if "main_category" in daily_sales.columns:
         scopes.append(("pickup_point_category", ["pickup_point", "main_category"]))
@@ -805,6 +1065,7 @@ def run_analysis(
     for grain, dimensions in scopes:
         level_sales = daily_sales
         if grain == "pickup_point_concept":
+            # Restrict concept panels to recent history to control their dense row count.
             recent_cutoff = daily_sales["date"].max() - pd.Timedelta(
                 days=CONCEPT_LOOKBACK_DAYS - 1
             )
@@ -819,6 +1080,7 @@ def run_analysis(
         try:
             panel = build_daily_panel(daily, dimensions, max_rows=max_panel_rows)
         except PanelSizeLimitError as exc:
+            # Skip only this grain and keep the reason in the final run summary.
             LOGGER.warning("Skipping %s forecasts: %s", grain, exc)
             skipped_levels.append({"grain": grain, "reason": str(exc)})
             continue
@@ -839,6 +1101,7 @@ def run_analysis(
     if not all_predictions:
         raise RuntimeError("No forecast levels fit within the daily panel row limit.")
 
+    # Keep detailed holdout predictions and aggregate scores in separate outputs.
     predictions_frame = pd.concat(all_predictions, ignore_index=True)
     forecasts_frame = pd.concat(all_forecasts, ignore_index=True)
     metrics_frame = pd.DataFrame(all_metrics)
@@ -846,6 +1109,7 @@ def run_analysis(
     forecasts_frame.to_parquet(output_dir / "next_day_forecasts.parquet", index=False)
     metrics_frame.to_csv(output_dir / "forecast_metrics.csv", index=False)
 
+    # Record which requested levels actually ran so skipped levels are explicit.
     audit.update(
         {
             "first_order_date": lines["date"].min().date().isoformat(),
@@ -877,6 +1141,11 @@ def run_analysis(
 
 
 def _parse_args() -> argparse.Namespace:
+    """Define and parse command-line options for the forecasting script.
+
+    Returns:
+        argparse.Namespace: Parsed paths, column overrides, and run options.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--orders", type=Path, default=DEFAULT_ORDERS)
     parser.add_argument(
@@ -918,6 +1187,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Run the forecast workflow using command-line arguments."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     args = _parse_args()
     run_analysis(

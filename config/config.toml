@@ -2,7 +2,111 @@
 
 output_processed_tables = "data/processed"
 
+# Sales-forecasting workstream outputs. Debug runs (the inference.py
+# __main__ entry point and analysis/run_sales_forecast_debug.py) write to a
+# separate directory so breakpoints can be hit without clobbering the
+# regular outputs.
+sales_forecasting_output_dir = "data/results/figures/workstream_3"
+sales_forecasting_debug_output_dir = "data/results/debug/figures/workstream_3_debug"
+
 customer_path = "data/raw/customer_orders_2024-01_2026-08.parquet"
 pickup_path = "data/raw/pickup_point_orders_2024-01_2026-08.parquet"
 product_reference_path = "data/raw/product_reference.parquet"
 snapshot_path = "data/raw/product_snapshots_bruxelles_2024-01_2026-08.parquet"
+product_top_path = "data/raw/product_top_bruxelles_2024-01_2026-08.parquet"
+
+[forecasting]
+
+# Subdirectory of a run's output directory where the per-grain
+# test-prediction Plotly charts are written; an absolute path here replaces
+# the output directory entirely.
+figures_dir = "figures"
+
+max_rows_panel = 5_000_000
+concept_lookback_days = 120
+
+# Maximum temporal holdout (calendar days) for the train/test evaluation.
+holdout_days = 56
+
+# Days a DDM product may still sell past its expiry date (DLC: none).
+ddm_grace_days = 90
+
+# Rounds between xgboost's training-progress lines. Caveat: xgboost prints
+# these via print() to stdout, NOT through the logging module, so they appear
+# in the console regardless of the log level — which is the point here.
+log_every_n_rounds = 50
+
+# Granularities to forecast, matched against the labels build_scopes produces.
+# Labels carry the actual column names (validated against the parquet schemas:
+# ean_code, product_concept, main_category exist; product_category does not).
+# Remove an entry to skip that grain per run and tune its parameters below.
+forecast_grains = [
+    "pickup_point",
+    "pickup_point_main_category",
+    "pickup_point_product_concept",
+]
+
+date_columns = ["order_datetime", "order_date"]
+pickup_columns = [
+    "pickup_point",
+    "pickup_point_id",
+    "pickup_point_name",
+    "pickup_id",
+    "pickup_location",
+]
+
+product_columns = ["ean_code", "product_id", "ean"]
+quantity_columns = ["quantity", "units", "units_sold"]
+
+discount_bins = [0, 0.10, 0.20, 0.30, 0.50, 1.01]
+discount_labels = ["0-10%", "10-20%", "20-30%", "30-50%", "50%+"]
+
+snapshot_columns = [
+    "snapshot_date",
+    "ean_code",
+    "quantity_put_on_sale_start_of_day",
+    "quantity_sold",
+    "quantity_end_sales",
+    "new_price",
+    "old_price",
+    "date_type",
+    "expiry_date",
+]
+
+[feature_engineering]
+feature_lags = [1, 7, 14, 28]
+rolling_windows = [7, 28]
+numeric_features = [
+    "lag_1",
+    "lag_7",
+    "lag_14",
+    "lag_28",
+    "rolling_mean_7",
+    "rolling_mean_28",
+    "history_days",
+    "day_of_week",
+    "is_weekend",
+    "month",
+    "day_of_year_sin",
+    "day_of_year_cos",
+]
+
+[model]
+
+# Boosting-round patience for early stopping on the holdout. Comment out to
+# train every configured round.
+early_stopping_rounds = 50
+
+[model.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 6
+learning_rate = 0.05
+subsample = 0.8
+colsample_bytree = 0.8
+reg_lambda = 1.0
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
