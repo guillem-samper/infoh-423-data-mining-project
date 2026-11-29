@@ -6,8 +6,13 @@ output_processed_tables = "data/processed"
 # __main__ entry point and analysis/run_sales_forecast_debug.py) write to a
 # separate directory so breakpoints can be hit without clobbering the
 # regular outputs.
-sales_forecasting_output_dir = "data/results/figures/workstream_3"
-sales_forecasting_debug_output_dir = "data/results/debug/figures/workstream_3_debug"
+sales_forecasting_output_dir = "data/results/workstream_3"
+sales_forecasting_debug_output_dir = "data/results/debug/workstream_3_debug"
+
+# Data-quality / availability workstream outputs. The HTML dashboard is
+# written to a per-run timestamped folder under runs/ and copied to
+# data_quality_dashboard.html at this base (always the latest run).
+data_quality_output_dir = "data/results/workstream_1"
 
 customer_path = "data/raw/customer_orders_2024-01_2026-08.parquet"
 pickup_path = "data/raw/pickup_point_orders_2024-01_2026-08.parquet"
@@ -35,6 +40,37 @@ ddm_grace_days = 90
 # these via print() to stdout, NOT through the logging module, so they appear
 # in the console regardless of the log level — which is the point here.
 log_every_n_rounds = 50
+
+# Forecast mode: what the XGBoost model(s) should produce.
+#   "point"    — single point estimate only (uses [model.xgboost_parameters]
+#                objective, e.g. count:poisson); quantiles are ignored
+#   "quantile" — one model per entry in `quantiles` only (objective
+#                reg:quantileerror); no separate point-estimate model
+#   "both"     — point estimate AND one quantile model per entry in `quantiles`
+forecast_mode = "quantile"
+
+# Quantile levels to predict when forecast_mode is "quantile" or "both".
+# Predictions are emitted as xgboost_p10 / xgboost_p50 / xgboost_p90 ...
+# The median (0.5) is always treated as the central forecast.
+quantiles = [0.1, 0.5, 0.9]
+
+# Business-context thresholds for feature engineering.
+# Products with <= this many days to expiry are flagged as "urgent".
+urgent_expiry_days = 3
+# Discount at or above this fraction is flagged as a "hot deal".
+hot_deal_threshold = 0.3
+
+# Quick sanity-check mode: set true for a fast end-to-end run before the big
+# one. Forces n_estimators to quick_n_estimators, disables early stopping,
+# and skips quantile models. The pipeline runs in minutes instead of hours.
+quick_mode = false
+quick_n_estimators = 10
+
+# When true, each Dagster run writes to its own subdirectory
+# (output_dir/runs/<run_id>/) so runs never overwrite each other.
+# The run timestamp and run_id are recorded inside each run directory
+# (_run_info.json) and as columns in every output table.
+per_run_output_dirs = true
 
 # Granularities to forecast, matched against the labels build_scopes produces.
 # Labels carry the actual column names (validated against the parquet schemas:
@@ -77,18 +113,49 @@ snapshot_columns = [
 feature_lags = [1, 7, 14, 28]
 rolling_windows = [7, 28]
 numeric_features = [
+    # Lag / rolling history
     "lag_1",
     "lag_7",
     "lag_14",
     "lag_28",
     "rolling_mean_7",
     "rolling_mean_28",
+    "rolling_std_7",
+    "rolling_std_28",
+    "trend_7",
     "history_days",
+    # Calendar
     "day_of_week",
     "is_weekend",
     "month",
     "day_of_year_sin",
     "day_of_year_cos",
+    "is_holiday",
+    "days_to_holiday",
+    "is_payday",
+    # Business-context features (merged from pickup-point daily features)
+    "n_orders",
+    "n_unique_customers",
+    "avg_basket_units",
+    "mean_discount_pct",
+    "max_discount_pct",
+    "hot_deal_ratio",
+    "mean_days_to_expiry",
+    "urgent_sale_ratio",
+    "dlc_ratio",
+    "mean_days_past_ddm",
+    "max_days_past_ddm",
+    "regular_client_ratio",
+    "evening_order_ratio",
+    "n_distinct_products",
+    # Day-level supply features (merged from snapshots on date)
+    "day_total_stock",
+    "day_total_sold",
+    "day_n_products",
+    "day_stockout_rate",
+    "day_no_stock_rate",
+    "day_mean_discount",
+    "day_sell_through",
 ]
 
 [model]
@@ -110,3 +177,93 @@ tree_method = "hist"
 enable_categorical = true
 random_state = 42
 n_jobs = -1
+
+# Data-quality cleaning rules. All thresholds are configurable so the
+# cleaning can be tuned without touching code. The data_quality_report asset
+# records how many rows each rule affected.
+[data_quality]
+
+# Deduplication: when duplicate keys have conflicting values, keep the row
+# with the highest quantity (most complete order). "first" keeps the first.
+dedup_strategy = "max_quantity"
+
+# Expiry dates beyond this many days after the order date are treated as
+# data-entry errors (e.g. 2049-12-31 defaults) and capped.
+max_reasonable_expiry_days = 365
+
+# Quantities above this are capped (outlier protection).
+max_quantity = 100
+
+# Snapshot duplicate keys (same date+ean+branch) are aggregated:
+# quantities summed, prices averaged.
+snapshot_agg_quantities = ["quantity_sold", "quantity_end_sales", "quantity_put_on_sale_start_of_day", "origin_quantity"]
+snapshot_agg_prices = ["new_price", "old_price", "unit_weight"]
+
+# Products whose unit_quantity exceeds this are flagged as outliers.
+max_unit_quantity = 1000
+
+# Category normalization: prefer the snapshot category over the reference
+# main_category when they disagree (snapshots are more recent).
+prefer_snapshot_category = true
+
+# Optional explicit canonical names for category/concept normalization.
+# Key = normalized form (lowercase, accents folded, punctuation removed,
+# filler words like "et" dropped, trailing plural "s" stripped — e.g.
+# "fruit legume", "aperitif"), value = the display name to use. When empty,
+# the most frequent raw spelling becomes the canonical form (e.g.
+# "Fruits & légumes" wins over "Fruits et légumes" because it is more frequent).
+name_aliases = {}
+
+# Audit thresholds for validating forecast results. A check that fails logs
+# a WARNING and is recorded in run_summary.json under "audit".
+#   max_wape:        WAPE above this is flagged (1.0 = 100% error)
+#   min_coverage:    fraction of actuals that must fall within
+#                    [min(quantiles), max(quantiles)] (0.5 = 50%)
+#   max_flat_ratio:  fraction of rows with zero quantile spread allowed
+#                    before the grain is flagged as degenerate (0 disables)
+[audit]
+max_wape = 2.0
+min_coverage = 0.5
+max_flat_ratio = 0.0
+
+# Hyperparameter search — runs as its own Dagster asset (forecast_hyperparameter_search).
+# Set enabled = true and materialize that asset; designed to run overnight.
+[hyperparameter_search]
+enabled = true
+
+# "grid" tries every combination in [hyperparameter_search.params] (with the
+# params below that is 486 combos — too many for an overnight run).
+# "random" samples n_trials combinations from the lists — recommended.
+search_type = "random"
+n_trials = 50
+random_seed = 42
+
+# Metric to minimize: "wape" | "mae" | "pinball" (pinball only for quantile models).
+scoring = "pinball"
+
+# Number of expanding-window temporal folds per (grain, model) — more folds
+# = more robust but slower. Each fold trains with early stopping on its own holdout.
+cv_splits = 3
+
+# Holdout days per fold (same rule as the main pipeline: min(holdout, max(7, 20%))).
+holdout_days = 56
+
+# Which grains and model types to search. "point" searches the point-estimate
+# model; "quantile" searches each quantile in `quantile_levels` separately.
+grains = ["pickup_point", "pickup_point_main_category", "pickup_point_product_concept"]
+modes = ["point", "quantile"]
+quantile_levels = [0.15, 0.5, 0.85]
+
+# Training budget per trial.
+early_stopping_rounds = 50
+max_n_estimators = 5000
+
+# Parameter lists to search over. Each key is an XGBoost parameter; values are
+# the candidates. For "random", n_trials combos are sampled from these lists.
+[hyperparameter_search.params]
+max_depth = [3, 6, 9]
+learning_rate = [0.01, 0.05, 0.1]
+subsample = [0.6, 0.8, 1.0]
+colsample_bytree = [0.6, 0.8, 1.0]
+reg_lambda = [0.5, 1.0, 2.0]
+min_child_weight = [1, 5]

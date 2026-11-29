@@ -1,0 +1,524 @@
+"""HTML data-quality dashboard builders for workstream 1.
+
+Pure functions: they take the raw/clean DataFrames plus the per-rule issue
+counts recorded by the ``clean_*`` assets (``dq_issues_*.json``) and return
+Plotly figures / HTML fragments. The ``data_quality_dashboard`` asset
+assembles them into one self-contained HTML file (plotly.js is inlined in
+the first figure, so the file also works offline).
+
+Page design: a single dashboard-style page — KPI cards up top, per-table
+panels in a two-column grid, no data tables, plotly modebar hidden.
+"""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+
+from dagster_data_mining.defs.data_quality.data_quality import (
+    CATEGORY_COLORS,
+    CATEGORY_LABELS,
+    CLEAN_KEY_COLUMNS,
+    RAW_KEY_COLUMNS,
+    category_totals,
+    rule_category,
+    rule_label,
+)
+
+STATUS_COLORS = {
+    "Normal Sales": "#2ca02c",
+    "Sold Out (Censored Demand)": "#d62728",
+    "Weak Demand": "#ff7f0e",
+    "Missing Stock": "#7f7f7f",
+}
+
+# Human-readable labels for the dataset keys used in the page.
+PRETTY_NAMES = {
+    "raw_customers": "Customer orders",
+    "raw_pickup_orders": "Pickup-point orders",
+    "raw_product_reference": "Product reference",
+    "raw_product_snapshots": "Product snapshots",
+    "clean_customers": "Customer orders",
+    "clean_pickup_orders": "Pickup-point orders",
+    "clean_product_snapshots": "Product snapshots",
+    "clean_product_reference": "Product reference",
+}
+
+_PLOTLY_CONFIG = {"displayModeBar": False}
+
+_SKIP_KEYS = {"rows_before", "rows_after", "rows_removed_total"}
+
+
+def pretty(name: str) -> str:
+    """Human-readable label for a dataset key."""
+    return PRETTY_NAMES.get(name, name.replace("_", " ").title())
+
+
+def profile_raw_table(df: pd.DataFrame, key_cols: list[str]) -> dict[str, Any]:
+    """Basic quality profile of a raw table: size, missingness, duplicate keys."""
+    missing = df.isna().sum()
+    return {
+        "rows": int(len(df)),
+        "columns": int(df.shape[1]),
+        "duplicate_key_rows": int(df.duplicated(subset=key_cols).sum()),
+        "missing_per_column": {c: int(v) for c, v in missing.items()},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Small HTML building blocks (KPI cards, stat chips, panels)
+# ---------------------------------------------------------------------------
+
+
+def kpi_cards_html(overview: list[dict[str, Any]]) -> str:
+    """Row of KPI cards: one per dataset, raw -> clean rows and % removed."""
+    cards = []
+    for r in overview:
+        removed_cls = "down" if r["rows_removed"] > 0 else "up"
+        removed_txt = (
+            f"−{r['rows_removed']:,} rows ({r['pct_removed']:.2f}%) removed"
+            if r["rows_removed"] > 0
+            else "no rows removed"
+        )
+        cards.append(
+            f'<div class="kpi-card">'
+            f'<div class="name">{html.escape(pretty(r["dataset"]))}</div>'
+            f'<div class="big">{r["rows_after"]:,}</div>'
+            f'<div class="sub">clean rows, from {r["rows_before"]:,} raw</div>'
+            f'<div class="sub {removed_cls}">{removed_txt}</div>'
+            f"</div>"
+        )
+    return f'<div class="kpi-grid">{"".join(cards)}</div>'
+
+
+def stat_html(value: int, label: str) -> str:
+    """Compact inline statistic (big number + label), green when zero."""
+    cls = "stat-num" if value > 0 else "stat-num zero"
+    return (
+        f'<div class="stat"><div class="{cls}">{value:,}</div>'
+        f'<div class="stat-label">{html.escape(label)}</div></div>'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cleaning-effect figures
+# ---------------------------------------------------------------------------
+
+
+def category_chips_html(issues: dict[str, Any]) -> str:
+    """Inline stat chips: Removed / Aggregated / Corrected rows affected.
+
+    These are sums of per-rule counts and can overlap (one row may trigger
+    several rules); the true unique row reduction is the KPI card's
+    "rows removed".
+    """
+    totals = category_totals(issues)
+    parts = []
+    for cat in ("removed", "aggregated", "corrected"):
+        parts.append(
+            f'<div class="stat"><div class="stat-num" style="color:{CATEGORY_COLORS[cat]}">'
+            f'{totals[cat]:,}</div><div class="stat-label">{CATEGORY_LABELS[cat].lower()}'
+            f" rows affected (rules overlap)"
+            f"</div></div>"
+        )
+    return "".join(parts)
+
+
+def info_notes_html(issues: dict[str, Any]) -> str:
+    """Small text line listing audit-only counts (conflicts, imputations, ...)."""
+    items = [
+        f"{rule_label(k)}: {int(v):,}"
+        for k, v in issues.items()
+        if k not in _SKIP_KEYS
+        and isinstance(v, (int, np.integer))
+        and int(v) > 0
+        and rule_category(k) == "info"
+    ]
+    if not items:
+        return ""
+    return f'<p class="note">Audit counts (no rows changed by these): {" · ".join(items)}</p>'
+
+
+def validation_section_html(validation: pd.DataFrame) -> str:
+    """Post-cleaning validation results as colored status lines (no table)."""
+    lines = []
+    for dataset, grp in validation.groupby("dataset", sort=True):
+        failed = grp[~grp["passed"]]
+        label = pretty(dataset)
+        if failed.empty:
+            lines.append(
+                f'<div class="stat"><span class="status-ok">PASS</span>'
+                f'<div class="stat-label">{html.escape(label)} — all {len(grp)} checks passed</div></div>'
+            )
+        else:
+            detail = ", ".join(
+                f"{r['check']}={r['failing_rows']:,}" for _, r in failed.iterrows()
+            )
+            lines.append(
+                f'<div class="stat"><span class="status-watch">FAIL</span>'
+                f'<div class="stat-label">{html.escape(label)} — {detail}</div></div>'
+            )
+    return "".join(lines)
+
+
+def fig_cleaning_rules(issues: dict[str, Any]) -> go.Figure | None:
+    """Bar chart of rows affected per cleaning rule, colored by operation type.
+
+    Audit-only counts ("info") are excluded from the chart; residual
+    missingness is shown in the "Quality after cleaning" section instead.
+    Log scale on the value axis when counts span a wide range, so small rules
+    stay visible next to large ones.
+    """
+    rows = [
+        {"rule": rule_label(k), "rows": int(v), "cat": rule_category(k)}
+        for k, v in issues.items()
+        if k not in _SKIP_KEYS
+        and isinstance(v, (int, np.integer))
+        and int(v) > 0
+        and rule_category(k) != "info"
+    ]
+    if not rows:
+        return None
+    df = pd.DataFrame(rows).sort_values("rows", ascending=True)
+    log_x = df["rows"].max() / max(df["rows"].min(), 1) > 50
+    fig = px.bar(
+        df,
+        x="rows",
+        y="rule",
+        color="cat",
+        orientation="h",
+        color_discrete_map=CATEGORY_COLORS,
+        category_orders={"cat": ["removed", "aggregated", "corrected", "info"]},
+        labels={"rows": "rows affected", "rule": "", "cat": "operation"},
+        text=df["rows"].map("{:,}".format),
+        log_x=log_x,
+    )
+    fig.update_traces(textposition="auto", textfont_size=11)
+    fig.update_layout(
+        height=max(220, 26 * len(df) + 110),
+        margin=dict(l=10, r=60, t=46, b=40),
+        legend=dict(title="operation", orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+    if log_x:
+        fig.update_xaxes(
+            type="log",
+            tickmode="array",
+            tickvals=[1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000],
+            ticktext=["1", "10", "100", "1k", "10k", "100k", "1M", "10M"],
+        )
+    return fig
+
+
+def interpretation_html(
+    overview: list[dict[str, Any]],
+    clean_profiles: dict[str, dict[str, Any]],
+    issues_by_dataset: dict[str, dict[str, Any]],
+) -> str:
+    """Short plain-language bullets per dataset, for the operations team."""
+    bullets = []
+    for r in overview:
+        name = r["dataset"]
+        label = pretty(name)
+        removed, pct = r["rows_removed"], r["pct_removed"]
+        issues = issues_by_dataset.get(name, {})
+        ops = {
+            k: int(v)
+            for k, v in issues.items()
+            if k not in _SKIP_KEYS and isinstance(v, (int, np.integer)) and int(v) > 0
+            and rule_category(k) != "info"
+        }
+        top = max(ops, key=ops.get) if ops else None
+        parts = [f"<b>{html.escape(label)}</b>: {removed:,} rows removed ({pct:.2f}%)"]
+        if top is not None:
+            parts.append(f"main operation: {rule_label(top)} ({ops[top]:,})")
+        prof = clean_profiles.get(name)
+        if prof:
+            residual_missing = sum(prof["missing_per_column"].values())
+            residual_dups = prof["duplicate_key_rows"]
+            if residual_missing or residual_dups:
+                bits = []
+                if residual_missing:
+                    bits.append(f"{residual_missing:,} missing values remain")
+                if residual_dups:
+                    bits.append(f"{residual_dups:,} duplicate keys remain")
+                parts.append("; ".join(bits) + " — see “Quality after cleaning”")
+            else:
+                parts.append("no missing values or duplicate keys remain")
+        bullets.append(f"<li>{' — '.join(parts)}.</li>")
+    return f'<ul class="interp">{"".join(bullets)}</ul>'
+
+
+# ---------------------------------------------------------------------------
+# Raw-table quality figures
+# ---------------------------------------------------------------------------
+
+
+def fig_missing_per_column(df: pd.DataFrame, title: str = "Columns with missing values") -> go.Figure | None:
+    """Bar chart of missing values, only for columns that actually have any.
+
+    Returns None when no column has missing values, so the caller can show a
+    "no missing values" note instead.
+    """
+    miss = df.isna().sum()
+    miss = miss[miss > 0].sort_values(ascending=True)
+    if miss.empty:
+        return None
+    pct = (miss / len(df) * 100).round(2)
+    fig = px.bar(
+        x=miss.values,
+        y=miss.index,
+        orientation="h",
+        labels={"x": "rows missing", "y": ""},
+        title=title,
+        text=[f"{c:,} ({p}%)" for c, p in zip(miss.values, pct.values)],
+        custom_data=[pct.values],
+    )
+    fig.update_traces(textposition="auto", textfont_size=11)
+    fig.update_layout(
+        height=max(180, 26 * len(miss) + 90),
+        margin=dict(l=10, r=90, t=50, b=40),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Daily availability figures
+# ---------------------------------------------------------------------------
+
+
+def fig_status_counts(availability: pd.DataFrame) -> go.Figure:
+    counts = availability["status"].value_counts()
+    fig = px.bar(
+        x=counts.index,
+        y=counts.values,
+        color=counts.index,
+        color_discrete_map=STATUS_COLORS,
+        labels={"x": "daily status", "y": "product-days"},
+        title="Daily availability — status distribution (product-days)",
+        text=[f"{v:,}" for v in counts.values],
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_layout(height=380, showlegend=False)
+    return fig
+
+
+def fig_status_share_over_time(availability: pd.DataFrame) -> go.Figure:
+    """Weekly share (%) of each availability status over time."""
+    wk = (
+        availability.groupby([pd.Grouper(key="snapshot_date", freq="W"), "status"])
+        .size()
+        .unstack(fill_value=0)
+    )
+    share = wk.div(wk.sum(axis=1).replace(0, np.nan), axis=0) * 100
+    fig = px.area(
+        share,
+        labels={"snapshot_date": "week", "value": "share of product-days (%)", "status": "status"},
+        title="Daily availability — status share over time (weekly)",
+        color_discrete_map=STATUS_COLORS,
+    )
+    fig.update_layout(height=420, yaxis_title="share of product-days (%)")
+    return fig
+
+
+def fig_stock_flow_over_time(availability: pd.DataFrame) -> go.Figure:
+    """Weekly totals of start stock, units sold, and end stock."""
+    wk = (
+        availability.set_index("snapshot_date")
+        .resample("W")[["start_stock", "units_sold", "end_stock"]]
+        .sum()
+    )
+    fig = px.line(
+        wk,
+        labels={"snapshot_date": "week", "value": "units", "variable": ""},
+        title="Daily availability — weekly stock flow (start / sold / end)",
+    )
+    fig.update_layout(height=420, yaxis_title="units per week")
+    return fig
+
+
+def fig_sellthrough_by_category(availability: pd.DataFrame, top_n: int = 15) -> go.Figure:
+    """Sell-through rate (sold / start stock) for the top categories by volume."""
+    cat = availability.groupby("main_category", dropna=False).agg(
+        sold=("units_sold", "sum"), start=("start_stock", "sum")
+    )
+    cat = cat[cat["start"] > 0].sort_values("start", ascending=False).head(top_n)
+    cat["sell_through_pct"] = 100 * cat["sold"] / cat["start"]
+    cat = cat.sort_values("sell_through_pct", ascending=True)
+    fig = px.bar(
+        x=cat["sell_through_pct"],
+        y=cat.index,
+        orientation="h",
+        labels={"x": "sell-through (%)", "y": "main category"},
+        title=f"Sell-through by category — top {top_n} categories by stock volume",
+        text=cat["sell_through_pct"].map("{:.1f}%".format),
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_layout(height=max(300, 24 * len(cat) + 120))
+    return fig
+
+
+def fig_missing_stock_hotspots(availability: pd.DataFrame, top_n: int = 20) -> go.Figure:
+    """Product concepts with the most 'Missing Stock' product-days."""
+    ms = (
+        availability.loc[availability["status"] == "Missing Stock"]
+        .groupby("product_concept")
+        .size()
+        .sort_values(ascending=False)
+        .head(top_n)
+        .sort_values(ascending=True)
+    )
+    fig = px.bar(
+        x=ms.values,
+        y=ms.index,
+        orientation="h",
+        labels={"x": "product-days with missing stock", "y": "product concept"},
+        title=f"Missing-stock hotspots — top {top_n} concepts",
+        text=[f"{v:,}" for v in ms.values],
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_layout(height=max(300, 22 * len(ms) + 120))
+    return fig
+
+
+def fig_discount_distribution(availability: pd.DataFrame, sample: int = 200_000) -> go.Figure:
+    """Distribution of the daily discount depth (1 - new/old price), sampled."""
+    df = availability.dropna(subset=["avg_old_price", "avg_new_price"])
+    if len(df) > sample:
+        df = df.sample(sample, random_state=42)
+    old = df["avg_old_price"].replace(0, np.nan)
+    disc = ((old - df["avg_new_price"]) / old).clip(0, 1) * 100
+    fig = px.histogram(
+        x=disc,
+        nbins=50,
+        labels={"x": "discount vs old price (%)", "y": "product-days"},
+        title="Discount depth distribution on listed product-days (sampled)",
+    )
+    fig.update_layout(height=380)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# HTML assembly
+# ---------------------------------------------------------------------------
+
+_PAGE_CSS = """
+body { font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+       margin: 0; background: #eef1f5; color: #1f2937; }
+header { background: #111827; color: #fff; padding: 18px 32px; }
+header h1 { margin: 0 0 4px 0; font-size: 22px; }
+header p { margin: 0; color: #9ca3af; font-size: 13px; }
+main { padding: 20px 32px 56px 32px; max-width: 1240px; margin: 0 auto; }
+section { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
+          padding: 18px 22px; margin-bottom: 24px;
+          box-shadow: 0 1px 2px rgba(16,24,40,.05); }
+h2 { margin: 0 0 4px 0; font-size: 18px; border-bottom: 2px solid #2563eb; padding-bottom: 8px; }
+h3 { font-size: 14px; color: #374151; margin: 0 0 6px 0; }
+.note { color: #6b7280; font-size: 13px; margin: 4px 0 12px 0; }
+.ok { color: #15803d; font-size: 13px; font-weight: 600; margin: 6px 0; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+            gap: 14px; margin-top: 14px; }
+.kpi-card { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 10px;
+            padding: 14px 16px; }
+.kpi-card .name { font-size: 12px; color: #6b7280; text-transform: uppercase;
+                  letter-spacing: .05em; font-weight: 600; }
+.kpi-card .big { font-size: 28px; font-weight: 700; margin: 6px 0 2px; color: #111827; }
+.kpi-card .sub { font-size: 13px; color: #6b7280; }
+.kpi-card .down { color: #b91c1c; font-weight: 600; }
+.kpi-card .up { color: #15803d; font-weight: 600; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 6px; }
+.panel { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 10px;
+         padding: 12px 14px; }
+.panel h3 { margin-bottom: 2px; }
+.panel .meta { font-size: 12px; color: #6b7280; margin-bottom: 8px; }
+.stat { display: flex; align-items: baseline; gap: 10px; margin: 6px 0 2px; }
+.stat-num { font-size: 24px; font-weight: 700; color: #b91c1c; }
+.stat-num.zero { color: #15803d; }
+.stat-label { font-size: 12px; color: #6b7280; }
+ul.interp { margin: 10px 0 4px 0; padding-left: 20px; font-size: 14px; line-height: 1.7; }
+.status-ok { color: #15803d; font-weight: 600; font-size: 12px; }
+.status-watch { color: #b45309; font-weight: 600; font-size: 12px; }
+.js-plotly-plot .plotly .modebar { display: none; }
+@media (max-width: 1050px) { .grid2 { grid-template-columns: 1fr; } }
+"""
+
+
+def _render_item(item: Any, plotly_inlined: bool) -> tuple[str, bool]:
+    """Render one section item; returns (html_fragment, plotly_inlined)."""
+    if isinstance(item, str):
+        return item, plotly_inlined
+    if isinstance(item, tuple) and item and item[0] == "panel":
+        _, heading, meta, sub_items = item
+        inner: list[str] = [f"<h3>{html.escape(heading)}</h3>"]
+        if meta:
+            inner.append(f'<div class="meta">{html.escape(meta)}</div>')
+        for sub in sub_items:
+            frag, plotly_inlined = _render_item(sub, plotly_inlined)
+            inner.append(frag)
+        return f'<div class="panel">{"".join(inner)}</div>', plotly_inlined
+    if item is not None:
+        return (
+            item.to_html(
+                full_html=False,
+                include_plotlyjs=(not plotly_inlined),
+                config=_PLOTLY_CONFIG,
+            ),
+            True,
+        )
+    return "", plotly_inlined
+
+
+def assemble_html(
+    title: str,
+    generated_at: str,
+    sections: list[tuple[str, str, list[Any]]],
+) -> str:
+    """Assemble sections into one self-contained dashboard page.
+
+    Each section is ``(heading, intro_html, items)``. Items are Plotly
+    figures, raw HTML strings, or ``("panel", heading, meta, [items...])``
+    tuples rendered as cards inside a two-column grid wrapper. plotly.js is
+    inlined exactly once, in the first figure of the page.
+    """
+    parts = [
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        f"<title>{html.escape(title)}</title>",
+        f"<style>{_PAGE_CSS}</style>",
+        "</head><body>",
+        f"<header><h1>{html.escape(title)}</h1>"
+        f"<p>Generated {html.escape(generated_at)} · Happy Hours Market — workstream 1 (data quality &amp; availability)</p></header>",
+        "<main>",
+    ]
+    plotly_inlined = False
+    for heading, intro, items in sections:
+        parts.append("<section>")
+        parts.append(f"<h2>{html.escape(heading)}</h2>")
+        if intro:
+            parts.append(f'<p class="note">{intro}</p>')
+        # Wrap panels in a grid for a dashboard look.
+        rendered: list[str] = []
+        panel_buf: list[str] = []
+
+        def flush_panels() -> None:
+            if panel_buf:
+                rendered.append(f'<div class="grid2">{"".join(panel_buf)}</div>')
+                panel_buf.clear()
+
+        for item in items:
+            if isinstance(item, tuple) and item and item[0] == "panel":
+                frag, plotly_inlined = _render_item(item, plotly_inlined)
+                panel_buf.append(frag)
+            else:
+                flush_panels()
+                frag, plotly_inlined = _render_item(item, plotly_inlined)
+                rendered.append(frag)
+        flush_panels()
+        parts.extend(rendered)
+        parts.append("</section>")
+    parts.append("</main></body></html>")
+    return "\n".join(parts)

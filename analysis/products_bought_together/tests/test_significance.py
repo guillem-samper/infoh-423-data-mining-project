@@ -115,7 +115,9 @@ class SignificanceTests(unittest.TestCase):
             windows[column] = value
 
         with self.assertRaisesRegex(ValueError, "contingency"):
-            evaluate_significance(rules, windows, 0.05, "exploratory", "a", "b", use_by=True)
+            evaluate_significance(
+                rules, windows, 0.05, "exploratory", "a", "b", use_by=True
+            )
 
 
 if __name__ == "__main__":

@@ -94,10 +94,17 @@ def build_test_predictions_figure(
         )
     final_model = methods[-1]
 
+    # Quantile columns present in the holdout frame (xgboost_p10, ...)
+    quantile_cols = sorted(
+        (c for c in predictions.columns if c.startswith("xgboost_p")),
+        key=lambda c: float(c.removeprefix("xgboost_p")) / 100,
+    )
+
     # Same clipping as the metrics: Poisson XGBoost can go slightly negative.
+    clip_cols = methods + quantile_cols
     daily = (
-        predictions.assign(**{m: predictions[m].clip(lower=0) for m in methods})
-        .groupby("date", as_index=False)[[ACTUAL_COLUMN, *methods]]
+        predictions.assign(**{m: predictions[m].clip(lower=0) for m in clip_cols})
+        .groupby("date", as_index=False)[[ACTUAL_COLUMN, *clip_cols]]
         .sum()
         .sort_values("date")
     )
@@ -112,7 +119,45 @@ def build_test_predictions_figure(
             line=dict(color=_ACTUAL_COLOR, width=3),
         )
     )
+
+    # Quantile band: fill between lowest and highest quantile
+    if len(quantile_cols) >= 2:
+        low_col, high_col = quantile_cols[0], quantile_cols[-1]
+        band_color = "rgba(214, 39, 40, 0.15)"
+        fig.add_trace(
+            go.Scatter(
+                x=daily["date"].tolist() + daily["date"].tolist()[::-1],
+                y=daily[high_col].tolist() + daily[low_col].tolist()[::-1],
+                fill="toself",
+                fillcolor=band_color,
+                line=dict(color="rgba(0,0,0,0)"),
+                name=f"quantile band [{low_col}, {high_col}]",
+                hoverinfo="skip",
+                showlegend=True,
+            )
+        )
+        # Draw each quantile line (thin, semi-transparent)
+        for qc in quantile_cols:
+            is_median = qc == quantile_cols[len(quantile_cols) // 2]
+            fig.add_trace(
+                go.Scatter(
+                    x=daily["date"],
+                    y=daily[qc],
+                    mode="lines",
+                    name=f"{qc} (WAPE {_wape_suffix(predictions, qc)})",
+                    line=dict(
+                        color=_FINAL_MODEL_COLOR
+                        if is_median
+                        else "rgba(214,39,40,0.5)",
+                        width=2.5 if is_median else 1,
+                        dash="solid" if is_median else "dash",
+                    ),
+                )
+            )
+
     for method in methods:
+        if method == final_model and quantile_cols:
+            continue  # point xgboost is superseded by quantile lines when present
         is_final = method == final_model
         label = f"{method} (WAPE {_wape_suffix(predictions, method)})"
         if is_final:
@@ -135,12 +180,16 @@ def build_test_predictions_figure(
     last_day = daily["date"].max()
     n_series = predictions[dimensions].drop_duplicates().shape[0]
     n_days = predictions["date"].nunique()
+    quantile_note = (
+        f"quantiles: {', '.join(quantile_cols)}" if quantile_cols else "point estimate"
+    )
     fig.update_layout(
         title=dict(
             text=(
                 f"[{grain}] Test-set (holdout) predictions - final model vs baselines"
                 f"<br><sub>holdout {first_day:%Y-%m-%d} to {last_day:%Y-%m-%d} "
-                f"({n_days} days, {n_series} series) - predictions clipped at 0; "
+                f"({n_days} days, {n_series} series) - {quantile_note} - "
+                f"predictions clipped at 0; "
                 f"trained on history before the holdout only (no data leakage)</sub>"
             ),
             x=0.01,
@@ -155,9 +204,10 @@ def build_test_predictions_figure(
         margin=dict(t=110),
     )
     logger.info(
-        "[%s] Built test-prediction figure: %d models, %d holdout days, %d series",
+        "[%s] Built test-prediction figure: %d models + %d quantiles, %d holdout days, %d series",
         grain,
         len(methods),
+        len(quantile_cols),
         n_days,
         n_series,
     )

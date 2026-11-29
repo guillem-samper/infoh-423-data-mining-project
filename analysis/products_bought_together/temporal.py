@@ -115,9 +115,7 @@ def evaluate_rule_windows(
         }
         candidate_itemsets = {(item,) for item in relevant_items}
         for rule in taxonomy_rules:
-            combined_itemset = tuple(
-                sorted((*rule.antecedent, *rule.consequent))
-            )
+            combined_itemset = tuple(sorted((*rule.antecedent, *rule.consequent)))
             candidate_itemsets.update(
                 (rule.antecedent, rule.consequent, combined_itemset)
             )
@@ -137,32 +135,24 @@ def evaluate_rule_windows(
             antecedent, consequent = rule.antecedent, rule.consequent
             antecedent_count = itemset_counts[antecedent]
             consequent_count = itemset_counts[consequent]
-            joint_count = itemset_counts[
-                tuple(sorted((*antecedent, *consequent)))
-            ]
+            joint_count = itemset_counts[tuple(sorted((*antecedent, *consequent)))]
             has_absent_item = any(
-                itemset_counts[(item,)] == 0
-                for item in (*antecedent, *consequent)
+                itemset_counts[(item,)] == 0 for item in (*antecedent, *consequent)
             )
             confidence = (
                 joint_count / antecedent_count if antecedent_count else float("nan")
             )
             lift = (
-                joint_count * validation_basket_count
+                joint_count
+                * validation_basket_count
                 / (antecedent_count * consequent_count)
                 if antecedent_count and consequent_count
                 else float("nan")
             )
-            if (
-                min_confidence is not None
-                and not antecedent_count
-            ) or (
-                min_lift is not None
-                and (not antecedent_count or not consequent_count)
+            if (min_confidence is not None and not antecedent_count) or (
+                min_lift is not None and (not antecedent_count or not consequent_count)
             ):
-                status = (
-                    "item_absent" if has_absent_item else "side_not_cooccurring"
-                )
+                status = "item_absent" if has_absent_item else "side_not_cooccurring"
             elif support_count_floor is not None and joint_count < support_count_floor:
                 status = "below_support_floor"
             elif (min_confidence is not None and confidence < min_confidence) or (
@@ -188,8 +178,7 @@ def evaluate_rule_windows(
                     "support": support,
                     "confidence": confidence,
                     "lift": lift,
-                    "leverage": support
-                    - antecedent_support * consequent_support,
+                    "leverage": support - antecedent_support * consequent_support,
                     "validation_status": status,
                 }
             )

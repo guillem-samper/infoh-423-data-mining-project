@@ -171,14 +171,28 @@ class BasketConstructionTests(unittest.TestCase):
         Returns:
             None.
         """
-        lines = pd.DataFrame([{
-            "order_id": "O1", "ean_code": "A", "order_datetime": "2025-01-03",
-            "pick_up_date": "2025-01-03", "expiry_date": "2025-01-01",
-            "date_type": "DLC", "quantity": 0, "old_price": 10, "new_price": 10,
-        }])
+        lines = pd.DataFrame(
+            [
+                {
+                    "order_id": "O1",
+                    "ean_code": "A",
+                    "order_datetime": "2025-01-03",
+                    "pick_up_date": "2025-01-03",
+                    "expiry_date": "2025-01-01",
+                    "date_type": "DLC",
+                    "quantity": 0,
+                    "old_price": 10,
+                    "new_price": 10,
+                }
+            ]
+        )
         eligible, _ = clean_customer_order_lines(
-            lines, filter_dlc_expiry=False, filter_ddm_expiry=False, ddm_grace_days=0,
-            filter_discounted_price=False, filter_positive_quantity=False,
+            lines,
+            filter_dlc_expiry=False,
+            filter_ddm_expiry=False,
+            ddm_grace_days=0,
+            filter_discounted_price=False,
+            filter_positive_quantity=False,
         )
         self.assertEqual(len(eligible), 1)
 

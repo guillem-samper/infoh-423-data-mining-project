@@ -27,10 +27,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 @dataclass(frozen=True)
 class AnalysisConfig:
     """Store and validate paths, date ranges, and analysis policies."""
-    
+
     # READ def __post_init__(self) to validate settings and resolve paths
     # -----------------------------------------------------------------------
-
 
     # Input and output paths
     customer_path: Path = (
@@ -66,20 +65,26 @@ class AnalysisConfig:
     minimum_confidence: float = 0.1
     use_lift: bool = True
     minimum_lift: float = 1.0
-    filter_validation: bool = True # Keep only rules that meet validation thresholds also
-    use_fisher: bool = True # use Fisher's exact test for significance
-    use_by: bool = True # use Benjamini-Yekutieli correction for multiple testing
-    significance_alpha: float = 0.05 # significance level for statistical tests
+    filter_validation: bool = (
+        True  # Keep only rules that meet validation thresholds also
+    )
+    use_fisher: bool = True  # use Fisher's exact test for significance
+    use_by: bool = True  # use Benjamini-Yekutieli correction for multiple testing
+    significance_alpha: float = 0.05  # significance level for statistical tests
 
     # Filtering and preprocessing options
-    filter_dlc_expiry: bool = True # Filter out items past DLC expiry
-    filter_ddm_expiry: bool = True # Filter out items past DDM expiry
-    ddm_grace_days: int = 90 # Grace period in days for DDM expiry
-    filter_discounted_price: bool = True # Filter out items with discounted price
-    filter_positive_quantity: bool = True # Filter out items with non-positive quantity
-    impute_categories: bool = True # Impute missing categories, ie fill in missing category values based on available data
-    snapshot_history: str = "all" # Options for snapshot history, e.g., "all" or "training"
-    label_policy: str = "unique_mode" # Options for label policy, e.g., "unique_mode" or "none"
+    filter_dlc_expiry: bool = True  # Filter out items past DLC expiry
+    filter_ddm_expiry: bool = True  # Filter out items past DDM expiry
+    ddm_grace_days: int = 90  # Grace period in days for DDM expiry
+    filter_discounted_price: bool = True  # Filter out items with discounted price
+    filter_positive_quantity: bool = True  # Filter out items with non-positive quantity
+    impute_categories: bool = True  # Impute missing categories, ie fill in missing category values based on available data
+    snapshot_history: str = (
+        "all"  # Options for snapshot history, e.g., "all" or "training"
+    )
+    label_policy: str = (
+        "unique_mode"  # Options for label policy, e.g., "unique_mode" or "none"
+    )
 
     # Ranking configuration for association rules, specifying the order and direction of ranking (True for ascending, False for descending)
     ranking: tuple[tuple[str, bool], ...] = (
@@ -88,7 +93,7 @@ class AnalysisConfig:
         ("lift", False),
         ("confidence", False),
     )
-    snapshot_batch_size: int = 100000 # Number of snapshots to process in each batch
+    snapshot_batch_size: int = 100000  # Number of snapshots to process in each batch
 
     def __post_init__(self) -> None:
         """Validate settings and resolve relative input/output paths.
@@ -142,9 +147,7 @@ class AnalysisConfig:
             self.training_end_exclusive <= self.validation_start
             or self.validation_end_exclusive <= self.training_start
         )
-        if not (
-            training_is_valid and validation_is_valid and periods_do_not_overlap
-        ):
+        if not (training_is_valid and validation_is_valid and periods_do_not_overlap):
             raise ValueError(
                 "Training and validation ranges must be nonempty and non-overlapping."
             )
@@ -173,9 +176,7 @@ class AnalysisConfig:
             or self.minimum_lift < 0
         ):
             raise ValueError("Invalid rule thresholds.")
-        if not 0 < self.significance_alpha < 1 or (
-            self.use_by and not self.use_fisher
-        ):
+        if not 0 < self.significance_alpha < 1 or (self.use_by and not self.use_fisher):
             raise ValueError("Alpha must be in (0, 1), and BY requires Fisher.")
         if self.ddm_grace_days < 0 or self.snapshot_batch_size < 1:
             raise ValueError(

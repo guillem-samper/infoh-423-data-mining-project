@@ -188,9 +188,7 @@ def derive_rules(
     # Keep pair traversal order for historical tie ranks; longer rules use
     # explicit item-side ordering to make ties reproducible.
     pair_itemsets = [
-        itemset
-        for itemset in supports
-        if len(itemset) == 2 and 2 in itemset_lengths
+        itemset for itemset in supports if len(itemset) == 2 and 2 in itemset_lengths
     ]
     longer_itemsets = sorted(
         itemset
@@ -337,8 +335,14 @@ def mine_level(
         raise AssertionError(f"Direct support recount disagrees for {level}.")
 
     all_rules, selected = derive_rules(
-        support_counts, len(metadata), level, min_count, min_confidence, min_lift,
-        itemset_lengths, ranking,
+        support_counts,
+        len(metadata),
+        level,
+        min_count,
+        min_confidence,
+        min_lift,
+        itemset_lengths,
+        ranking,
     )
     return selected, {
         "taxonomy_level": level,

@@ -91,9 +91,7 @@ def run_pipeline(config, output_directory: Path) -> dict:
         columns=["ean_code", "product_concept", "main_category"],
     )
     snapshot_cutoff = (
-        config.training_end_exclusive
-        if config.snapshot_history == "training"
-        else None
+        config.training_end_exclusive if config.snapshot_history == "training" else None
     )
     categories = (
         load_snapshot_category_pairs(
