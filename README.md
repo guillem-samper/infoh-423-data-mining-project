@@ -11,8 +11,10 @@ Ensure [`uv`](https://docs.astral.sh/uv/) is installed following their [official
 Create a virtual environment, and install the required dependencies using _sync_:
 
 ```bash
-uv sync
+uv sync --extra forecasting
 ```
+
+The forecasting extra is needed at startup because Dagster loads the sales-forecasting definitions, which import XGBoost.
 
 Then, activate the virtual environment:
 
@@ -39,7 +41,7 @@ Then activate the virtual environment:
 Install the required dependencies:
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[forecasting]" dagster-dg-cli dagster-webserver
 ```
 
 ### Running Dagster
@@ -51,6 +53,14 @@ dg dev
 ```
 
 Open http://localhost:3000 in your browser to see the project.
+
+To run the sales-forecasting flow, materialize one of its result assets:
+`next_day_forecasts`, `forecast_metrics`, or `forecast_test_predictions`.
+Include the upstream assets (`raw_customers`, `raw_product_reference`,
+`forecast_order_lines`, `forecast_order_audit`, and `forecast_daily_sales`) in
+the materialization selection. Dagster will execute them in dependency order.
+The daily sales table and forecast result files are written to the output
+directory configured in `config/config.toml`.
 
 ## Learn more
 
