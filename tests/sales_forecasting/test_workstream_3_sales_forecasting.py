@@ -1,5 +1,6 @@
-import unittest
+import json
 import tempfile
+import unittest
 from pathlib import Path
 
 import pandas as pd
@@ -186,12 +187,26 @@ class RollingBacktestTests(unittest.TestCase):
                 Path(temporary_directory),
                 folds=3,
                 holdout_days=28,
+                n_estimators=50,
+                early_stopping_rounds=5,
             )
+            config_path = Path(temporary_directory) / "rolling_backtest_config.json"
+            config = json.loads(config_path.read_text(encoding="utf-8"))
 
         overall = metrics.loc[metrics["pickup_point"].eq("ALL")]
         self.assertEqual(overall["fold"].nunique(), 3)
         self.assertTrue(overall["test_start"].is_monotonic_increasing)
         self.assertIn("rolling_mean_28", set(overall["model"]))
+        self.assertIn("xgboost_best_rounds", metrics.columns)
+        self.assertEqual(config["xgboost_parameters"]["n_estimators"], 50)
+        self.assertEqual(config["early_stopping_rounds"], 5)
+        self.assertTrue(
+            all(
+                result["xgboost_best_rounds"] <= 50
+                for fold in config["fold_results"]
+                for result in fold["grains"].values()
+            )
+        )
 
 
 if __name__ == "__main__":

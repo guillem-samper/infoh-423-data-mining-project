@@ -62,6 +62,19 @@ the materialization selection. Dagster will execute them in dependency order.
 The daily sales table and forecast result files are written to the output
 directory configured in `config/config.toml`.
 
+To validate forecasts over multiple historical windows, run:
+
+```bash
+uv run --extra forecasting python -m analysis.workstream_3_rolling_backtest \
+  --daily-sales data/results/figures/workstream_3/daily_sales_by_pickup_product.parquet \
+  --output data/results/figures/workstream_3/rolling_backtest \
+  --require-xgboost
+```
+
+The rolling backtest applies early stopping within each training fold and
+writes fold metrics, predictions, and the settings/selected round counts to
+the output directory.
+
 ## Learn more
 
 To learn more about this template and Dagster in general:
