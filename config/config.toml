@@ -2,16 +2,9 @@
 
 output_processed_tables = "data/processed"
 
-# Sales-forecasting workstream outputs. Debug runs (the inference.py
-# __main__ entry point and analysis/run_sales_forecast_debug.py) write to a
-# separate directory so breakpoints can be hit without clobbering the
-# regular outputs.
 sales_forecasting_output_dir = "data/results/workstream_3"
 sales_forecasting_debug_output_dir = "data/results/debug/workstream_3_debug"
 
-# Data-quality / availability workstream outputs. The HTML dashboard is
-# written to a per-run timestamped folder under runs/ and copied to
-# data_quality_dashboard.html at this base (always the latest run).
 data_quality_output_dir = "data/results/workstream_1"
 
 customer_path = "data/raw/customer_orders_2024-01_2026-08.parquet"
@@ -20,11 +13,12 @@ product_reference_path = "data/raw/product_reference.parquet"
 snapshot_path = "data/raw/product_snapshots_bruxelles_2024-01_2026-08.parquet"
 product_top_path = "data/raw/product_top_bruxelles_2024-01_2026-08.parquet"
 
+
+
 [forecasting]
 
 # Subdirectory of a run's output directory where the per-grain
-# test-prediction Plotly charts are written; an absolute path here replaces
-# the output directory entirely.
+# test-prediction Plotly charts are written;
 figures_dir = "figures"
 
 max_rows_panel = 5_000_000
@@ -36,50 +30,38 @@ holdout_days = 56
 # Days a DDM product may still sell past its expiry date (DLC: none).
 ddm_grace_days = 90
 
-# Rounds between xgboost's training-progress lines. Caveat: xgboost prints
-# these via print() to stdout, NOT through the logging module, so they appear
-# in the console regardless of the log level — which is the point here.
+#Verbosity for the progress of the xboost training
 log_every_n_rounds = 50
 
-# Forecast mode: what the XGBoost model(s) should produce.
-#   "point"    — single point estimate only (uses [model.xgboost_parameters]
-#                objective, e.g. count:poisson); quantiles are ignored
-#   "quantile" — one model per entry in `quantiles` only (objective
-#                reg:quantileerror); no separate point-estimate model
-#   "both"     — point estimate AND one quantile model per entry in `quantiles`
-forecast_mode = "quantile"
+# Forecast mode: "point" "quantile" or "both"
+forecast_mode = "point"
 
 # Quantile levels to predict when forecast_mode is "quantile" or "both".
-# Predictions are emitted as xgboost_p10 / xgboost_p50 / xgboost_p90 ...
-# The median (0.5) is always treated as the central forecast.
-quantiles = [0.1, 0.5, 0.9]
+quantiles = [0.15, 0.5, 0.85]
 
-# Business-context thresholds for feature engineering.
+# FEATURE ENGINEERING
 # Products with <= this many days to expiry are flagged as "urgent".
 urgent_expiry_days = 3
 # Discount at or above this fraction is flagged as a "hot deal".
 hot_deal_threshold = 0.3
 
-# Quick sanity-check mode: set true for a fast end-to-end run before the big
-# one. Forces n_estimators to quick_n_estimators, disables early stopping,
-# and skips quantile models. The pipeline runs in minutes instead of hours.
+# Quick sanity-check mode, make it faster by setting a smal amount of estimators
 quick_mode = false
 quick_n_estimators = 10
 
 # When true, each Dagster run writes to its own subdirectory
 # (output_dir/runs/<run_id>/) so runs never overwrite each other.
-# The run timestamp and run_id are recorded inside each run directory
-# (_run_info.json) and as columns in every output table.
 per_run_output_dirs = true
 
-# Granularities to forecast, matched against the labels build_scopes produces.
+# Granularities to forecast, matched against the labels _resolve_scopes produces.
 # Labels carry the actual column names (validated against the parquet schemas:
-# ean_code, product_concept, main_category exist; product_category does not).
 # Remove an entry to skip that grain per run and tune its parameters below.
 forecast_grains = [
     "pickup_point",
     "pickup_point_main_category",
     "pickup_point_product_concept",
+    "main_category",
+    "product_concept",
 ]
 
 date_columns = ["order_datetime", "order_date"]
@@ -178,6 +160,7 @@ enable_categorical = true
 random_state = 42
 n_jobs = -1
 
+
 # Data-quality cleaning rules. All thresholds are configurable so the
 # cleaning can be tuned without touching code. The data_quality_report asset
 # records how many rows each rule affected.
@@ -214,6 +197,17 @@ prefer_snapshot_category = true
 # "Fruits & légumes" wins over "Fruits et légumes" because it is more frequent).
 name_aliases = {}
 
+# Daily-availability dashboard knobs (data_quality_dashboard asset).
+# How many categories to show in the sell-through chart.
+availability_sellthrough_top_n = 15
+# No-stock/unknown-stock hotspots: concepts ranked by RATE (share of their
+# product-days with no/unknown stock), showing the top N concepts that have
+# at least this many observed product-days (avoids noise from tiny concepts).
+availability_hotspot_top_n = 20
+availability_hotspot_min_product_days = 30
+# How many categories to include in the discount-by-category box plot.
+availability_discount_top_categories = 10
+
 # Audit thresholds for validating forecast results. A check that fails logs
 # a WARNING and is recorded in run_summary.json under "audit".
 #   max_wape:        WAPE above this is flagged (1.0 = 100% error)
@@ -235,7 +229,7 @@ enabled = true
 # params below that is 486 combos — too many for an overnight run).
 # "random" samples n_trials combinations from the lists — recommended.
 search_type = "random"
-n_trials = 50
+n_trials = 5
 random_seed = 42
 
 # Metric to minimize: "wape" | "mae" | "pinball" (pinball only for quantile models).
@@ -243,24 +237,54 @@ scoring = "pinball"
 
 # Number of expanding-window temporal folds per (grain, model) — more folds
 # = more robust but slower. Each fold trains with early stopping on its own holdout.
-cv_splits = 3
+cv_splits = 2
 
 # Holdout days per fold (same rule as the main pipeline: min(holdout, max(7, 20%))).
 holdout_days = 56
 
 # Which grains and model types to search. "point" searches the point-estimate
 # model; "quantile" searches each quantile in `quantile_levels` separately.
-grains = ["pickup_point", "pickup_point_main_category", "pickup_point_product_concept"]
-modes = ["point", "quantile"]
+# Currently: quantile models only, on the pickup_point x main_category grain.
+# Workload = n_trials combos x len(modes x quantile_levels) targets x grains x cv_splits folds.
+grains = ["pickup_point_main_category"]
+modes = ["quantile"]
 quantile_levels = [0.15, 0.5, 0.85]
 
 # Training budget per trial.
 early_stopping_rounds = 50
 max_n_estimators = 5000
 
+# Logging verbosity during the search. Progress lines go to the Dagster logs
+# (visible live in `dagster dev` and the CLI): every log_every_n_trials-th
+# trial logs its params, mean score, per-trial time, elapsed time and ETA;
+# new best scores and per-target/per-grain milestones are always logged.
+# Live on-disk progress (tail-able while the run is going) is written to the
+# run folder: trials_partial.csv, trials.jsonl (one JSON object per trial),
+# best_so_far.json, progress.json (per grain), progress_overall.json (whole
+# run). At the end of the run the folder also gets experiments.json (config +
+# every trial + best params) and the base output dir gets a one-line summary
+# appended to hpo_runs.jsonl (one line per HPO run).
+log_every_n_trials = 1
+# Additionally log every fold's score and the early-stopping best iteration
+# of each fitted model.
+log_fold_details = false
+
+# Resume support: every completed trial is already persisted (trials.jsonl /
+# trials_partial.csv in the run folder), so an interrupted run loses nothing.
+# To CONTINUE an interrupted run instead of starting over, set this to the
+# interrupted run's folder, e.g.
+#   resume_from_dir = "data/results/workstream_3/runs/2026-11-29_21-23-04_d66e4778"
+# The next run then reuses every trial already completed there (same grain,
+# mode, quantile, params and quick_mode) instead of refitting it, and appends
+# the new trials to its own new run folder. Empty string = start fresh.
+# (Cleared 2026-11-30: the interrupted 7012411a run targeted other grains, so
+# none of its trials would match the main_category search anyway.)
+resume_from_dir = ""
+
 # Parameter lists to search over. Each key is an XGBoost parameter; values are
 # the candidates. For "random", n_trials combos are sampled from these lists.
 [hyperparameter_search.params]
+
 max_depth = [3, 6, 9]
 learning_rate = [0.01, 0.05, 0.1]
 subsample = [0.6, 0.8, 1.0]

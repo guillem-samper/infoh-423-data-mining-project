@@ -10,18 +10,26 @@ plus a stable copy at ``<data_quality_output_dir>/data_quality_dashboard.html``
 import json
 import logging
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import pandas as pd
 from dagster import AssetExecutionContext, Output, asset
 
 from dagster_data_mining.defs.data_quality import report as dq_report
+from dagster_data_mining.defs.data_quality.data_quality import (
+    CLEAN_KEY_COLUMNS,
+    RAW_KEY_COLUMNS,
+)
 from dagster_data_mining.load_config import settings
 
 logger = logging.getLogger(__name__)
 
-_RAW_DATASETS = ["raw_customers", "raw_pickup_orders", "raw_product_reference", "raw_product_snapshots"]
+_RAW_DATASETS = [
+    "raw_customers",
+    "raw_pickup_orders",
+    "raw_product_reference",
+    "raw_product_snapshots",
+]
 _CLEAN_DATASETS = [
     "clean_customers",
     "clean_pickup_orders",
@@ -42,6 +50,7 @@ def data_quality_dashboard(
     clean_product_snapshots: dict[str, Any],
     clean_product_reference: dict[str, Any],
     data_availability: pd.DataFrame,
+    data_availability_branch: pd.DataFrame,
     data_quality_validation: pd.DataFrame,
 ) -> Output[dict[str, Any]]:
     """Build the HTML data-quality report (raw quality, cleaning effect, availability).
@@ -80,7 +89,9 @@ def data_quality_dashboard(
                 "rows_before": before,
                 "rows_after": after,
                 "rows_removed": before - after,
-                "pct_removed": round(100.0 * (before - after) / before, 4) if before else 0.0,
+                "pct_removed": round(100.0 * (before - after) / before, 4)
+                if before
+                else 0.0,
             }
         )
     overview_section = (
@@ -96,7 +107,7 @@ def data_quality_dashboard(
     clean_profiles: dict[str, dict[str, Any]] = {}
     after_items: list[Any] = []
     for name, df in clean_tables.items():
-        key_cols = dq_report.CLEAN_KEY_COLUMNS[name]
+        key_cols = CLEAN_KEY_COLUMNS[name]
         profile = dq_report.profile_raw_table(df, key_cols)
         clean_profiles[name] = profile
         label = dq_report.pretty(name)
@@ -126,7 +137,12 @@ def data_quality_dashboard(
         )
         content.append(f'<div class="meta">{status}</div>')
         after_items.append(
-            ("panel", label, f"{profile['rows']:,} rows · {profile['columns']} columns", content)
+            (
+                "panel",
+                label,
+                f"{profile['rows']:,} rows · {profile['columns']} columns",
+                content,
+            )
         )
     after_section = (
         "Quality after cleaning",
@@ -144,11 +160,14 @@ def data_quality_dashboard(
     # --- Section 2: raw table quality ------------------------------------
     raw_items: list[Any] = []
     for name, df in raw_tables.items():
-        key_cols = dq_report.RAW_KEY_COLUMNS[name]
+        key_cols = RAW_KEY_COLUMNS[name]
         profile = dq_report.profile_raw_table(df, key_cols)
         context.log.info(
             "[%s] profile: %d rows, %d cols, %d duplicate-key rows",
-            name, profile["rows"], profile["columns"], profile["duplicate_key_rows"],
+            name,
+            profile["rows"],
+            profile["columns"],
+            profile["duplicate_key_rows"],
         )
         label = dq_report.pretty(name)
         missing_fig = dq_report.fig_missing_per_column(df)
@@ -190,7 +209,9 @@ def data_quality_dashboard(
         if info_note:
             content.append(info_note)
         if fig is None:
-            content.append('<p class="ok">No rows removed, aggregated, or corrected.</p>')
+            content.append(
+                '<p class="ok">No rows removed, aggregated, or corrected.</p>'
+            )
         clean_items.append(("panel", dq_report.pretty(name), "", content))
     clean_section = (
         "Cleaning rules applied",
@@ -200,17 +221,34 @@ def data_quality_dashboard(
 
     # --- Section 4: daily availability -----------------------------------
     avail = data_availability
+    avail_branch = data_availability_branch
     avail_items: list[Any] = [
-        dq_report.fig_status_counts(avail),
+        dq_report.availability_stats_html(avail, avail_branch),
+        (
+            "panel",
+            "Product-day level (company-wide)",
+            f"{len(avail):,} product-days",
+            [dq_report.fig_status_counts(avail)],
+        ),
+        (
+            "panel",
+            "Branch level (operational)",
+            f"{len(avail_branch):,} branch-days · {avail_branch['shop_branch'].nunique()} branches — what the product-day aggregate hides",
+            [dq_report.fig_branch_status_counts(avail_branch)],
+        ),
         dq_report.fig_status_share_over_time(avail),
+        dq_report.fig_observation_volume(avail),
         dq_report.fig_stock_flow_over_time(avail),
         dq_report.fig_sellthrough_by_category(avail),
-        dq_report.fig_missing_stock_hotspots(avail),
+        dq_report.fig_no_stock_hotspots(avail),
         dq_report.fig_discount_distribution(avail),
+        dq_report.fig_discount_by_category(avail),
     ]
     avail_section = (
         "Daily availability",
-        "Reconstructed from the cleaned snapshots: what was on the app each day, so weak demand can be told apart from missing stock.",
+        "Reconstructed from the cleaned snapshots (branch-level table saved as daily_availability_branch.parquet): "
+        "what was on the app each day, so weak demand can be told apart from missing stock. "
+        "Only observed product-days appear — see the coverage note at the top of this section.",
         avail_items,
     )
 
@@ -258,10 +296,17 @@ def data_quality_dashboard(
 
     size_mb = run_html_path.stat().st_size / 1e6
     context.log.info(
-        "Data-quality dashboard -> %s (%.1f MB) and %s", run_html_path, size_mb, stable_path
+        "Data-quality dashboard -> %s (%.1f MB) and %s",
+        run_html_path,
+        size_mb,
+        stable_path,
     )
     return Output(
-        value={"dashboard_html": str(run_html_path), "run_dir": str(run_dir), "overview": overview},
+        value={
+            "dashboard_html": str(run_html_path),
+            "run_dir": str(run_dir),
+            "overview": overview,
+        },
         metadata={
             "dashboard_file": str(run_html_path),
             "latest_copy": str(stable_path),

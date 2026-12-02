@@ -20,6 +20,7 @@ visible in this branch.
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,10 @@ from dagster_data_mining.defs.sales_forecasting.data_preparation import (
     prepare_order_lines,
 )
 from dagster_data_mining.defs.sales_forecasting.hyperparameter_search import (
+    _write_json_atomic,
+    find_resume_trials,
+    format_duration,
+    load_resume_rows,
     search_grain,
 )
 from dagster_data_mining.defs.sales_forecasting.data_summaries import (
@@ -80,7 +85,9 @@ def _resolve_run_folder(context: AssetExecutionContext) -> tuple[str, str]:
     # assets in the same run cannot each pick a different timestamp.
     ts = datetime.now(timezone.utc)
     folder = f"{ts.strftime('%Y-%m-%d_%H-%M-%S')}_{context.run_id[:8]}"
-    payload = json.dumps({"folder": folder, "run_timestamp": ts.isoformat(timespec="seconds")})
+    payload = json.dumps(
+        {"folder": folder, "run_timestamp": ts.isoformat(timespec="seconds")}
+    )
     try:
         fd = os.open(cache_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -187,7 +194,9 @@ def forecast_order_lines(
     Returns:
         Output[pd.DataFrame]: Valid order lines plus audit metadata.
     """
-    context.log.info("Preparing forecast order lines from %d rows", len(clean_customers["data"]))
+    context.log.info(
+        "Preparing forecast order lines from %d rows", len(clean_customers["data"])
+    )
     lines, audit = prepare_order_lines(clean_customers["data"])
     if lines.empty:
         raise ValueError("No valid order lines remain after validation.")
@@ -207,9 +216,7 @@ def forecast_order_lines(
             "valid_rows": audit["valid_rows"],
             "removed_rows": audit["removed_rows"],
             "missing_or_invalid_date": audit["missing_or_invalid_date"],
-            "nonpositive_or_invalid_quantity": audit[
-                "nonpositive_or_invalid_quantity"
-            ],
+            "nonpositive_or_invalid_quantity": audit["nonpositive_or_invalid_quantity"],
         },
     )
 
@@ -235,8 +242,12 @@ def forecast_daily_sales(
     Returns:
         Output[dict]: {"daily_sales": ..., "pp_daily_features": ...}.
     """
-    context.log.info("Building daily sales from %d order lines", len(forecast_order_lines))
-    daily_sales = aggregate_daily_sales(forecast_order_lines, clean_product_reference["data"])
+    context.log.info(
+        "Building daily sales from %d order lines", len(forecast_order_lines)
+    )
+    daily_sales = aggregate_daily_sales(
+        forecast_order_lines, clean_product_reference["data"]
+    )
     pp_features = build_pickup_point_daily_features(forecast_order_lines)
     context.log.info(
         "Daily sales: %d rows | pickup-point daily features: %d rows",
@@ -245,9 +256,18 @@ def forecast_daily_sales(
     )
 
     stamp = _run_stamp(context)
-    _save_parquet(daily_sales, "daily_sales_by_pickup_product.parquet", context, stamp=stamp)
-    _save_parquet(pp_features, "pickup_point_daily_features.parquet", context, stamp=stamp)
-    _save_csv(make_discount_summary(forecast_order_lines), "discount_summary.csv", context, stamp=stamp)
+    _save_parquet(
+        daily_sales, "daily_sales_by_pickup_product.parquet", context, stamp=stamp
+    )
+    _save_parquet(
+        pp_features, "pickup_point_daily_features.parquet", context, stamp=stamp
+    )
+    _save_csv(
+        make_discount_summary(forecast_order_lines),
+        "discount_summary.csv",
+        context,
+        stamp=stamp,
+    )
 
     return Output(
         value={"daily_sales": daily_sales, "pp_daily_features": pp_features},
@@ -320,7 +340,11 @@ def forecast_evaluation(
     pp_features = forecast_daily_sales["pp_daily_features"]
     supply_features = forecast_daily_supply_features
     run_stamp = _run_stamp(context)
-    context.log.info("Run timestamp: %s (run_id: %s)", run_stamp["run_timestamp"], run_stamp["run_id"])
+    context.log.info(
+        "Run timestamp: %s (run_id: %s)",
+        run_stamp["run_timestamp"],
+        run_stamp["run_id"],
+    )
     if settings.forecasting.quick_mode:
         context.log.warning(
             "QUICK MODE ON: n_estimators=%d, no early stopping, no quantiles. "
@@ -363,7 +387,9 @@ def forecast_evaluation(
                 daily, dimensions, max_rows=settings.forecasting.max_rows_panel
             )
         except PanelSizeLimitError as exc:
-            context.log.warning("[%s] Panel size limit exceeded; skipping: %s", grain, exc)
+            context.log.warning(
+                "[%s] Panel size limit exceeded; skipping: %s", grain, exc
+            )
             skipped_levels.append({"grain": grain, "reason": str(exc)})
             continue
 
@@ -557,23 +583,33 @@ def _resolve_scopes(
 ) -> list[tuple[str, list[str]]]:
     """List the granularities to forecast as (label, dimensions).
 
-    Mirrors ``pipeline.resolve_grains`` without the product-grain flag:
-    ``pickup_point`` always runs; taxonomy grains appear only when the
-    reference join provided those columns.
+    Exactly the grains listed in ``forecasting.forecast_grains`` that are
+    available after the reference join run — nothing is forced: setting
+    ``forecast_grains = ["pickup_point_product_concept"]`` evaluates ONLY
+    that grain. If the config matches nothing available, all available
+    grains run (with a warning) so a misconfigured list never yields an
+    empty run.
     """
-    candidates: list[tuple[str, list[str]]] = []
+    candidates: list[tuple[str, list[str]]] = [("pickup_point", ["pickup_point"])]
     if "main_category" in daily_sales.columns:
         candidates.append(
             ("pickup_point_main_category", ["pickup_point", "main_category"])
         )
+        # Taxonomy-only grain: units per main category per day across ALL
+        # pickup points (no pickup_point dimension, so no pp features merged).
+        candidates.append(("main_category", ["main_category"]))
     if "product_concept" in daily_sales.columns:
         candidates.append(
             ("pickup_point_product_concept", ["pickup_point", "product_concept"])
         )
+        # Taxonomy-only grain: units per product concept per day across ALL
+        # pickup points. Uses full history — the concept_lookback_days window
+        # applies only to the pickup_point_product_concept grain.
+        candidates.append(("product_concept", ["product_concept"]))
 
     available_labels = [label for label, _ in candidates]
     for label in FORECAST_GRAINS:
-        if label != "pickup_point" and label not in available_labels:
+        if label not in available_labels:
             logger.warning(
                 "Grain %s is in forecast_grains but its columns are unavailable; "
                 "skipped this run.",
@@ -583,8 +619,15 @@ def _resolve_scopes(
     if deselected:
         logger.info("Deselected by forecast_grains config: %s", deselected)
 
-    scopes: list[tuple[str, list[str]]] = [("pickup_point", ["pickup_point"])]
-    scopes.extend(c for c in candidates if c[0] in FORECAST_GRAINS)
+    scopes = [c for c in candidates if c[0] in FORECAST_GRAINS]
+    if not scopes:
+        logger.warning(
+            "None of forecast_grains=%s matched the available grains %s; "
+            "falling back to all available grains.",
+            FORECAST_GRAINS,
+            available_labels,
+        )
+        scopes = candidates
     return scopes
 
 
@@ -637,9 +680,11 @@ def forecast_hyperparameter_search(
         n_eval_combos = n_combos
     else:
         n_eval_combos = min(hps.n_trials, n_combos)
-    n_targets = len(hps.modes) + (len(hps.quantile_levels) if "quantile" in hps.modes else 0)
-    if "point" not in hps.modes:
-        n_targets = len(hps.quantile_levels)
+    n_targets = 0
+    if "point" in hps.modes:
+        n_targets += 1
+    if "quantile" in hps.modes:
+        n_targets += len(hps.quantile_levels)
     est_fits = n_eval_combos * n_targets * len(hps.grains) * hps.cv_splits
     context.log.info(
         "HPO start: %s search (%d of %d combos), scoring=%s, %d folds, grains=%s, modes=%s, quantiles=%s | "
@@ -670,19 +715,121 @@ def forecast_hyperparameter_search(
     scopes = [(g, d) for g, d in all_scopes if g in hps.grains]
     if not scopes:
         scopes = all_scopes
-        context.log.warning("No configured grains matched; using all: %s", [g for g, _ in scopes])
+        context.log.warning(
+            "No configured grains matched; using all: %s", [g for g, _ in scopes]
+        )
 
-    # Per-run output dir doubles as the live progress dir: every trial is
-    # appended to trials_partial.csv as it completes, so partial results are
-    # on disk even if the run is interrupted.
-    progress_dir = _output_dir(context)
+    # Run-level output dir (runs/<run_folder>/) holds the whole-run artifacts:
+    # _run_info.json, progress_overall.json and the final cross-grain
+    # aggregates. Each grain gets its OWN grain-first folder
+    # runs/<grain>/<run_folder>/ for the live per-trial files
+    # (trials.jsonl, trials_partial.csv, best_so_far.json, progress.json) and
+    # the per-grain final artifacts — so all runs of a grain sit together,
+    # ordered by timestamp. Every trial is appended as it completes, so
+    # partial results are on disk even if the run is interrupted.
+    output_dir = _output_dir(context)
+    if settings.forecasting.per_run_output_dirs:
+        runs_root = output_dir.parent  # <base>/runs
+        run_folder = output_dir.name
+        grain_dirs = {g: runs_root / g / run_folder for g, _ in scopes}
+    else:
+        runs_root = output_dir / "runs"
+        grain_dirs = {g: output_dir / g for g, _ in scopes}
+    for gdir in grain_dirs.values():
+        gdir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    context.log.info(
+        "HPO started at %s | live progress per grain in runs/<grain>/%s/: "
+        "trials_partial.csv, trials.jsonl, best_so_far.json, progress.json "
+        "(run-level heartbeat: %s/progress_overall.json) — e.g. `tail -f %s`",
+        started_at,
+        run_folder if settings.forecasting.per_run_output_dirs else "<run>",
+        output_dir,
+        (next(iter(grain_dirs.values())) / "trials_partial.csv"),
+    )
+
+    # Optional resume: reuse trials already completed in a previous
+    # (interrupted) run instead of refitting them. find_resume_trials matches
+    # any layout (grain-first, run-first or flat), so resume_from_dir may
+    # point at a run folder, a grain folder, or a bare run-folder name.
+    resume_rows: dict[tuple, dict[str, Any]] | None = None
+    if hps.resume_from_dir:
+        jsonl_files = find_resume_trials(
+            runs_root, hps.resume_from_dir, repo=Path.cwd()
+        )
+        if jsonl_files:
+            resume_rows = {}
+            for tj in jsonl_files:
+                resume_rows.update(load_resume_rows(tj.parent))
+            context.log.info(
+                "Resume enabled: %d completed trials loaded from %d trials.jsonl "
+                "matching %s — matching (grain, mode, quantile, params, quick_mode) "
+                "trials will be reused, not refitted",
+                len(resume_rows),
+                len(jsonl_files),
+                hps.resume_from_dir,
+            )
+        else:
+            context.log.warning(
+                "hyperparameter_search.resume_from_dir=%s matched no trials.jsonl "
+                "under %s; starting fresh",
+                hps.resume_from_dir,
+                runs_root,
+            )
+
+    est_total_trials = n_eval_combos * n_targets * max(len(scopes), 1)
+    global_trial_count = 0
+
+    def _on_trial(row: dict[str, Any]) -> None:
+        """Update the whole-run heartbeat after every completed trial."""
+        nonlocal global_trial_count
+        global_trial_count += 1
+        elapsed = time.perf_counter() - t0
+        remaining = max(est_total_trials - global_trial_count, 0)
+        eta = elapsed / global_trial_count * remaining if global_trial_count else None
+        _write_json_atomic(
+            {
+                "run_id": run_stamp["run_id"],
+                "run_timestamp": run_stamp["run_timestamp"],
+                "started_at": started_at,
+                "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "grain": row.get("grain"),
+                "trial_global": global_trial_count,
+                "est_total_trials": est_total_trials,
+                "pct_done": (
+                    round(100.0 * global_trial_count / est_total_trials, 1)
+                    if est_total_trials
+                    else 100.0
+                ),
+                "last_score": round(row.get("score", float("nan")), 6),
+                "elapsed_seconds": round(elapsed, 1),
+                "eta_seconds": round(eta, 1) if eta is not None else None,
+            },
+            output_dir / "progress_overall.json",
+        )
+
     all_trials: list[dict[str, Any]] = []
     all_best: dict[str, dict[str, Any]] = {}
-    for grain, dimensions in scopes:
-        context.log.info("=== HPO grain: %s ===", grain)
+    for gi, (grain, dimensions) in enumerate(scopes, start=1):
+        context.log.info(
+            "=== HPO grain %d/%d: %s (live files in %s) ===",
+            gi,
+            len(scopes),
+            grain,
+            grain_dirs[grain],
+        )
+        t_grain = time.perf_counter()
         trials, best = search_grain(
-            daily_sales, pp_features, supply, grain, dimensions,
-            progress_dir=progress_dir,
+            daily_sales,
+            pp_features,
+            supply,
+            grain,
+            dimensions,
+            progress_dir=grain_dirs[grain],  # grain-first: runs/<grain>/<run>/
+            log=context.log,
+            on_trial=_on_trial,
+            resume_rows=resume_rows,
         )
         for row in trials:
             row["run_timestamp"] = run_stamp["run_timestamp"]
@@ -690,6 +837,24 @@ def forecast_hyperparameter_search(
         all_trials.extend(trials)
         for key, params in best.items():
             all_best[f"{grain}|{key}"] = params
+        elapsed = time.perf_counter() - t0
+        eta = (
+            elapsed / global_trial_count * max(est_total_trials - global_trial_count, 0)
+            if global_trial_count
+            else None
+        )
+        context.log.info(
+            "=== HPO grain %s DONE (%d/%d) | %d trials this grain (%d resumed), %d total | grain took %s | elapsed %s | ETA %s ===",
+            grain,
+            gi,
+            len(scopes),
+            len(trials),
+            sum(1 for t in trials if t.get("resumed")),
+            global_trial_count,
+            format_duration(time.perf_counter() - t_grain),
+            format_duration(elapsed),
+            format_duration(eta),
+        )
 
     trials_df = pd.DataFrame(all_trials)
     output_dir = _output_dir(context)
@@ -698,12 +863,75 @@ def forecast_hyperparameter_search(
     trials_df.to_csv(results_path, index=False)
     with best_path.open("w", encoding="utf-8") as f:
         json.dump(all_best, f, indent=2, default=str)
+
+    # JSON experiment log: one self-contained record of this run — the config
+    # used, every trial evaluated, and the best params per grain|target.
+    experiments_path = output_dir / "experiments.json"
+    experiments = {
+        "run_id": run_stamp["run_id"],
+        "run_timestamp": run_stamp["run_timestamp"],
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "duration_seconds": round(time.perf_counter() - t0, 1),
+        "quick_mode": settings.forecasting.quick_mode,
+        "config": {
+            "enabled": hps.enabled,
+            "search_type": hps.search_type,
+            "n_trials_requested": hps.n_trials,
+            "combos_evaluated": n_eval_combos,
+            "random_seed": hps.random_seed,
+            "scoring": hps.scoring,
+            "cv_splits": hps.cv_splits,
+            "holdout_days": hps.holdout_days,
+            "grains": hps.grains,
+            "modes": hps.modes,
+            "quantile_levels": hps.quantile_levels,
+            "early_stopping_rounds": hps.early_stopping_rounds,
+            "max_n_estimators": hps.max_n_estimators,
+            "params_grid": hps.params,
+        },
+        "n_trials": int(len(all_trials)),
+        "best_params": all_best,
+        "trials": all_trials,
+    }
+    _write_json_atomic(experiments, experiments_path)
+
+    # Cross-run experiment registry: one JSON line per completed HPO run.
+    registry_path = settings.paths.sales_forecasting_output_dir / "hpo_runs.jsonl"
+    settings.paths.sales_forecasting_output_dir.mkdir(parents=True, exist_ok=True)
+    with registry_path.open("a", encoding="utf-8") as f:
+        f.write(
+            json.dumps(
+                {
+                    "run_id": run_stamp["run_id"],
+                    "run_timestamp": run_stamp["run_timestamp"],
+                    "output_dir": str(output_dir),
+                    "quick_mode": settings.forecasting.quick_mode,
+                    "search_type": hps.search_type,
+                    "combos_evaluated": n_eval_combos,
+                    "scoring": hps.scoring,
+                    "cv_splits": hps.cv_splits,
+                    "grains": hps.grains,
+                    "modes": hps.modes,
+                    "quantile_levels": hps.quantile_levels,
+                    "n_trials": int(len(all_trials)),
+                    "duration_seconds": round(time.perf_counter() - t0, 1),
+                    "best_params": all_best,
+                },
+                default=str,
+            )
+            + "\n"
+        )
+
     context.log.info(
-        "HPO done: %d trials, results -> %s, best params -> %s",
+        "HPO done: %d trials in %s | results -> %s | best params -> %s | experiment log -> %s",
         len(trials_df),
+        format_duration(time.perf_counter() - t0),
         results_path,
         best_path,
+        experiments_path,
     )
+    for key in sorted(all_best):
+        context.log.info("BEST %s -> %s", key, all_best[key])
 
     return Output(
         value={"trials": trials_df, "best_params": all_best},
@@ -713,6 +941,7 @@ def forecast_hyperparameter_search(
             "grains_searched": len(scopes),
             "best_params_file": str(best_path),
             "results_file": str(results_path),
+            "experiments_file": str(experiments_path),
             "run_timestamp": run_stamp["run_timestamp"],
             "run_id": run_stamp["run_id"],
         },

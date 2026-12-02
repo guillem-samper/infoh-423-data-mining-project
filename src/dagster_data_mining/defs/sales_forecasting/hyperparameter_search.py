@@ -18,6 +18,10 @@ import itertools
 import json
 import logging
 import math
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +48,28 @@ logger = logging.getLogger(__name__)
 HPS = settings.hyperparameter_search
 
 
-def _iter_param_combos() -> list[dict[str, Any]]:
+def format_duration(seconds: float | None) -> str:
+    """Human-readable duration, e.g. ``1h 04m 12s``; ``None``/NaN -> ``"?"``."""
+    if seconds is None or (isinstance(seconds, float) and math.isnan(seconds)):
+        return "?"
+    seconds = max(0.0, float(seconds))
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours >= 1:
+        return f"{int(hours)}h {int(minutes):02d}m {int(secs):02d}s"
+    if minutes >= 1:
+        return f"{int(minutes)}m {int(secs):02d}s"
+    return f"{secs:.1f}s"
+
+
+def _log_fn(log: Any) -> Any:
+    """Return the given logger-like object, or the module logger as fallback."""
+    return log if log is not None else logger
+
+
+def _iter_param_combos(log: Any = None) -> list[dict[str, Any]]:
     """Yield parameter combinations according to the configured search type."""
+    log_fn = _log_fn(log)
     params = HPS.params
     if not params:
         return [{}]
@@ -53,11 +77,8 @@ def _iter_param_combos() -> list[dict[str, Any]]:
     value_lists = [params[k] for k in keys]
 
     if HPS.search_type == "grid":
-        combos = [
-            dict(zip(keys, values))
-            for values in itertools.product(*value_lists)
-        ]
-        logger.info("Grid search: %d combinations", len(combos))
+        combos = [dict(zip(keys, values)) for values in itertools.product(*value_lists)]
+        log_fn.info("Grid search: %d combinations", len(combos))
         return combos
 
     # Random search: sample n_trials unique combos from the product space.
@@ -66,12 +87,16 @@ def _iter_param_combos() -> list[dict[str, Any]]:
     n = min(HPS.n_trials, len(all_combos))
     indices = rng.choice(len(all_combos), size=n, replace=False)
     combos = [dict(zip(keys, all_combos[i])) for i in indices]
-    logger.info("Random search: %d of %d possible combinations", n, len(all_combos))
+    log_fn.info("Random search: %d of %d possible combinations", n, len(all_combos))
     return combos
 
 
 def _temporal_folds(
-    featured: pd.DataFrame, grain: str, n_splits: int, holdout_days: int
+    featured: pd.DataFrame,
+    grain: str,
+    n_splits: int,
+    holdout_days: int,
+    log: Any = None,
 ) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
     """Create expanding-window temporal train/test folds.
 
@@ -103,7 +128,9 @@ def _temporal_folds(
                 featured.loc[featured["date"] >= cutoff].copy(),
             )
         )
-    logger.info("[%s] %d temporal folds (holdout %d days each)", grain, len(folds), test_days)
+    _log_fn(log).info(
+        "[%s] %d temporal folds (holdout %d days each)", grain, len(folds), test_days
+    )
     return folds
 
 
@@ -172,7 +199,109 @@ def _append_trial_csv(row: dict[str, Any], path: Path) -> None:
         writer = csv.DictWriter(f, fieldnames=list(row.keys()))
         if not exists:
             writer.writeheader()
-        writer.writerow({k: (json.dumps(v) if isinstance(v, list) else v) for k, v in row.items()})
+        writer.writerow(
+            {k: (json.dumps(v) if isinstance(v, list) else v) for k, v in row.items()}
+        )
+
+
+def _append_trial_jsonl(row: dict[str, Any], path: Path) -> None:
+    """Append one trial as a JSON line (JSONL) — crash-safe experiment log."""
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+
+
+def _trial_key(
+    grain: str,
+    mode: str,
+    quantile: float | None,
+    combo: dict[str, Any],
+    quick_mode: bool,
+) -> tuple:
+    """Identity of a trial: grain + target + exact params + training budget."""
+    params_json = json.dumps(combo, sort_keys=True, default=str)
+    return (grain, mode, quantile, params_json, quick_mode)
+
+
+RUN_FOLDER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}$")
+"""Run folder name pattern: ``YYYY-MM-DD_HH-MM-SS_<run_id[:8]>``."""
+
+
+def find_resume_trials(
+    runs_root: Path, resume_from_dir: str, repo: Path | None = None
+) -> list[Path]:
+    """Locate ``trials.jsonl`` files referenced by ``resume_from_dir``.
+
+    The reference may be a full/relative path (resolved against ``repo`` and
+    ``runs_root``), a bare run-folder name, a grain folder, or the runs root.
+    All on-disk layouts are matched — grain-first ``runs/<grain>/<run>/``,
+    run-first ``runs/<run>/<grain>/`` and flat ``runs/<run>/`` — so resuming
+    works no matter which layout the referenced run used.
+
+    Args:
+        runs_root (Path): The ``<base>/runs`` directory.
+        resume_from_dir (str): Config-style reference (path or folder name).
+        repo (Path | None): Repo root used to resolve relative references.
+
+    Returns:
+        list[Path]: Deduplicated, sorted ``trials.jsonl`` paths.
+    """
+    if not resume_from_dir:
+        return []
+    ref = Path(resume_from_dir)
+    bases: list[Path] = []
+    if ref.is_absolute():
+        bases.append(ref)
+    else:
+        if repo is not None:
+            bases.append(repo / ref)
+        bases.append(runs_root / ref)
+        if ref.parts and ref.parts[0] == "runs":
+            # ref given relative to the base, e.g. "runs/pickup_point"
+            bases.append(runs_root / Path(*ref.parts[1:]))
+        bases.append(runs_root.parent / ref)
+    found: list[Path] = []
+    for base in bases:
+        if base.is_dir():
+            found.extend(base.rglob("trials.jsonl"))
+    # Bare run-folder name referenced under a different layout axis.
+    name = ref.name
+    if RUN_FOLDER_RE.match(name):
+        found.extend(runs_root.glob(f"*/{name}/trials.jsonl"))  # runs/<grain>/<run>/
+        found.extend(runs_root.glob(f"{name}/trials.jsonl"))  # runs/<run>/ (flat)
+    return sorted(set(found))
+
+
+def load_resume_rows(resume_dir: Path) -> dict[tuple, dict[str, Any]]:
+    """Load completed trials from a previous run's ``trials.jsonl``.
+
+    Returns a dict keyed by :func:`_trial_key` so a new run can reuse any
+    trial that was already fully evaluated (same grain, mode, quantile,
+    params and quick_mode) instead of refitting it.
+    """
+    path = resume_dir / "trials.jsonl"
+    rows: dict[tuple, dict[str, Any]] = {}
+    if not path.exists():
+        logger.warning("Resume dir %s has no trials.jsonl; starting fresh", resume_dir)
+        return rows
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        combo = {k: row[k] for k in HPS.params if k in row}
+        key = _trial_key(
+            row.get("grain", ""),
+            row.get("mode", ""),
+            row.get("quantile"),
+            combo,
+            bool(row.get("quick_mode", False)),
+        )
+        rows[key] = row
+    logger.info("Resume: loaded %d completed trials from %s", len(rows), path)
+    return rows
 
 
 def _write_json_atomic(data: dict[str, Any], path: Path) -> None:
@@ -193,18 +322,33 @@ def search_grain(
     dimensions: list[str],
     *,
     progress_dir: Path | None = None,
+    log: Any = None,
+    on_trial: Callable[[dict[str, Any]], None] | None = None,
+    resume_rows: dict[tuple, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Run the hyperparameter search for one grain across all configured modes.
 
     Returns (trial_rows, best_params) where best_params is keyed by
     (mode, quantile) and maps to the best parameter dict found.
 
+    Logging: pass the Dagster ``context.log`` as ``log`` so progress lines
+    appear live in the UI/CLI event log. Every ``log_every_n_trials``-th trial
+    is logged with its params, mean score, per-trial time, elapsed time and
+    ETA; new best scores and per-target/per-grain milestones always log.
+    ``log_fold_details = true`` additionally logs each fold's score and the
+    early-stopping best iteration.
+
     When ``progress_dir`` is given, every completed trial is immediately
-    appended to ``progress_dir/trials_partial.csv`` and the running best
-    params are updated in ``progress_dir/best_so_far.json``, plus a
-    ``progress.json`` heartbeat — so results survive even if the run is
-    interrupted.
+    appended to ``progress_dir/trials_partial.csv``, the running best params
+    to ``progress_dir/best_so_far.json``, and a ``progress.json`` heartbeat
+    (with timing/ETA) — so results survive even if the run is interrupted.
+    ``on_trial`` (if given) is called with each trial row for cross-grain
+    progress tracking.
     """
+    log_fn = _log_fn(log)
+    t_start = time.perf_counter()
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
     level_sales = daily_sales
     if grain == "pickup_point_product_concept":
         cutoff = daily_sales["date"].max() - pd.Timedelta(
@@ -220,7 +364,7 @@ def search_grain(
             daily, dimensions, max_rows=settings.forecasting.max_rows_panel
         )
     except PanelSizeLimitError as exc:
-        logger.warning("[%s] Panel too large for HPO, skipping: %s", grain, exc)
+        log_fn.warning("[%s] Panel too large for HPO, skipping: %s", grain, exc)
         return [], {}
 
     if "pickup_point" in dimensions:
@@ -228,7 +372,9 @@ def search_grain(
     if supply_features is not None:
         panel = panel.merge(supply_features, on="date", how="left")
     featured = add_time_features(panel, dimensions)
-    folds = _temporal_folds(featured, grain, HPS.cv_splits, HPS.holdout_days)
+    folds = _temporal_folds(
+        featured, grain, HPS.cv_splits, HPS.holdout_days, log=log_fn
+    )
 
     # Pre-compute feature matrices per fold (shared across all trials).
     fold_data = []
@@ -243,7 +389,7 @@ def search_grain(
             )
         )
 
-    combos = _iter_param_combos()
+    combos = _iter_param_combos(log=log_fn)
     trial_rows: list[dict[str, Any]] = []
     best_params: dict[str, dict[str, Any]] = {}
     best_scores: dict[str, float] = {}
@@ -257,7 +403,7 @@ def search_grain(
             targets.append(("quantile", q))
 
     total_trials = len(combos) * len(targets)
-    logger.info(
+    log_fn.info(
         "[%s] Starting HPO: %d param combos x %d targets = %d trials, %d folds each",
         grain,
         len(combos),
@@ -267,35 +413,111 @@ def search_grain(
     )
 
     trial_idx = 0
+    trial_times: list[float] = []
     partial_csv = progress_dir / "trials_partial.csv" if progress_dir else None
+    partial_jsonl = progress_dir / "trials.jsonl" if progress_dir else None
     best_json = progress_dir / "best_so_far.json" if progress_dir else None
     heartbeat = progress_dir / "progress.json" if progress_dir else None
 
     def _heartbeat(**extra: Any) -> None:
         if heartbeat is not None:
+            elapsed = time.perf_counter() - t_start
+            remaining = total_trials - trial_idx
+            eta = (
+                (sum(trial_times) / len(trial_times)) * remaining
+                if trial_times and remaining
+                else 0.0
+            )
             _write_json_atomic(
                 {
                     "grain": grain,
                     "trial": trial_idx,
                     "total_trials": total_trials,
+                    "pct_done": (
+                        round(100.0 * trial_idx / total_trials, 1)
+                        if total_trials
+                        else 100.0
+                    ),
                     "best_scores": {k: round(v, 6) for k, v in best_scores.items()},
+                    "elapsed_seconds": round(elapsed, 1),
+                    "eta_seconds": round(eta, 1),
+                    "started_at": started_at,
+                    "updated_at": datetime.now(timezone.utc).isoformat(
+                        timespec="seconds"
+                    ),
                     **extra,
                 },
                 heartbeat,
             )
 
     for mode, quantile in targets:
-        target_label = mode if quantile is None else f"quantile_p{int(round(quantile * 100))}"
+        target_label = (
+            mode if quantile is None else f"quantile_p{int(round(quantile * 100))}"
+        )
+        log_fn.info(
+            "[%s] target %s START (mode=%s, quantile=%s, %d combos x %d folds)",
+            grain,
+            target_label,
+            mode,
+            quantile,
+            len(combos),
+            len(folds),
+        )
         for combo in combos:
             trial_idx += 1
-            fold_scores: list[float] = []
-            for train_x, train_y, test_x, test_y in fold_data:
-                model = _build_model(combo, quantile)
-                score = _score_fold(model, train_x, train_y, test_x, test_y, quantile)
-                if math.isnan(score):
-                    score = float("inf")
-                fold_scores.append(score)
-            mean_score = float(np.mean(fold_scores))
+            rkey = _trial_key(
+                grain, mode, quantile, combo, settings.forecasting.quick_mode
+            )
+            resumed_from = resume_rows.get(rkey) if resume_rows else None
+            t_trial = time.perf_counter()
+            if resumed_from is not None:
+                # Trial already fully evaluated in a previous (interrupted)
+                # run — reuse its score instead of refitting.
+                fold_scores = list(resumed_from.get("fold_scores", []))
+                mean_score = float(resumed_from["score"])
+                trial_seconds = 0.0
+                log_fn.info(
+                    "[%s] %s trial %d/%d | RESUMED from previous run (score=%.6f, params=%s)",
+                    grain,
+                    target_label,
+                    trial_idx,
+                    total_trials,
+                    mean_score,
+                    json.dumps(combo, sort_keys=True, default=str),
+                )
+            else:
+                fold_scores = []
+                for fold_idx, (train_x, train_y, test_x, test_y) in enumerate(
+                    fold_data, start=1
+                ):
+                    model = _build_model(combo, quantile)
+                    score = _score_fold(
+                        model, train_x, train_y, test_x, test_y, quantile
+                    )
+                    if math.isnan(score):
+                        score = float("inf")
+                    fold_scores.append(score)
+                    if HPS.log_fold_details:
+                        log_fn.info(
+                            "[%s] %s trial %d fold %d/%d | score=%.6f | best_iteration=%s",
+                            grain,
+                            target_label,
+                            trial_idx,
+                            fold_idx,
+                            len(fold_data),
+                            score,
+                            getattr(model, "best_iteration", None),
+                        )
+                mean_score = float(np.mean(fold_scores))
+                trial_seconds = time.perf_counter() - t_trial
+                trial_times.append(trial_seconds)
+            elapsed = time.perf_counter() - t_start
+            remaining = total_trials - trial_idx
+            eta = (
+                (sum(trial_times) / len(trial_times)) * remaining
+                if trial_times and remaining
+                else 0.0
+            )
             row: dict[str, Any] = {
                 "grain": grain,
                 "mode": mode,
@@ -303,12 +525,17 @@ def search_grain(
                 "trial": trial_idx,
                 "score": mean_score,
                 "fold_scores": fold_scores,
+                "trial_seconds": round(trial_seconds, 3),
+                "elapsed_seconds": round(elapsed, 1),
+                "quick_mode": settings.forecasting.quick_mode,
+                "resumed": resumed_from is not None,
                 **combo,
             }
             trial_rows.append(row)
 
             key = f"{mode}:{quantile}"
-            if key not in best_scores or mean_score < best_scores[key]:
+            is_new_best = key not in best_scores or mean_score < best_scores[key]
+            if is_new_best:
                 best_scores[key] = mean_score
                 best_params[key] = combo
 
@@ -316,6 +543,8 @@ def search_grain(
             # so partial results are on disk even if the run is interrupted.
             if partial_csv is not None:
                 _append_trial_csv(row, partial_csv)
+            if partial_jsonl is not None:
+                _append_trial_jsonl(row, partial_jsonl)
             if best_json is not None:
                 merged_best: dict[str, Any] = {}
                 if best_json.exists():
@@ -325,25 +554,50 @@ def search_grain(
                         merged_best = {}
                 merged_best.update({f"{grain}|{k}": v for k, v in best_params.items()})
                 _write_json_atomic(merged_best, best_json)
-            _heartbeat(target=target_label, last_score=round(mean_score, 6))
+            _heartbeat(
+                target=target_label,
+                last_params=combo,
+                last_score=round(mean_score, 6),
+                fold_scores=[round(s, 6) for s in fold_scores],
+                trial_seconds=round(trial_seconds, 2),
+            )
+            if on_trial is not None:
+                on_trial(row)
 
-            if trial_idx % 10 == 0 or trial_idx == total_trials:
-                logger.info(
-                    "[%s] %s trial %d/%d | score=%.4f | best so far=%.4f",
+            if (
+                trial_idx % HPS.log_every_n_trials == 0
+                or trial_idx == total_trials
+                or is_new_best
+            ):
+                params_str = ",".join(f"{k}={v}" for k, v in combo.items()) or "{}"
+                log_fn.info(
+                    "[%s] %s trial %d/%d (%.0f%%) | score=%.6f%s | %s | trial %s | elapsed %s | ETA %s",
                     grain,
                     target_label,
                     trial_idx,
                     total_trials,
+                    100.0 * trial_idx / total_trials,
                     mean_score,
-                    best_scores.get(key, float("inf")),
+                    " NEW BEST" if is_new_best else "",
+                    params_str,
+                    format_duration(trial_seconds),
+                    format_duration(elapsed),
+                    format_duration(eta),
                 )
 
-        logger.info(
-            "[%s] %s DONE | best score %.4f | best params %s",
+        log_fn.info(
+            "[%s] target %s DONE | best score %.6f | best params %s | grain elapsed %s",
             grain,
             target_label,
             best_scores.get(f"{mode}:{quantile}", float("inf")),
             best_params.get(f"{mode}:{quantile}", {}),
+            format_duration(time.perf_counter() - t_start),
         )
 
+    log_fn.info(
+        "[%s] grain DONE | %d trials in %s",
+        grain,
+        total_trials,
+        format_duration(time.perf_counter() - t_start),
+    )
     return trial_rows, best_params

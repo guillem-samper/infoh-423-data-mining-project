@@ -88,12 +88,16 @@ class ForecastingConfig(BaseModel):
     # overwrite each other.
     per_run_output_dirs: bool = True
 
-    # Grain labels carry the actual data columns they group on.
+    # Grain labels carry the actual data columns they group on. The plain
+    # "main_category" / "product_concept" labels are taxonomy-only grains
+    # (all pickup points combined).
     forecast_grains: list[str] = Field(
         default_factory=lambda: [
             "pickup_point",
             "pickup_point_main_category",
             "pickup_point_product_concept",
+            "main_category",
+            "product_concept",
         ]
     )
 
@@ -107,6 +111,14 @@ class ForecastingConfig(BaseModel):
 
 
 class XGBoostParametersConfig(BaseModel):
+    """XGBoost parameters for the forecasting models.
+
+    ``extra="allow"`` so ANY XGBoost kwarg can be set (TOML or at runtime,
+    e.g. from a notebook) and is passed through to ``XGBRegressor``.
+    """
+
+    model_config = SettingsConfigDict(extra="allow")
+
     objective: str
     eval_metric: str
     n_estimators: int = Field(gt=0)
@@ -115,6 +127,7 @@ class XGBoostParametersConfig(BaseModel):
     subsample: float = Field(gt=0, le=1)
     colsample_bytree: float = Field(gt=0, le=1)
     reg_lambda: float = Field(ge=0)
+    min_child_weight: float = Field(default=1.0, ge=0)
     tree_method: str
     enable_categorical: bool
     random_state: int
@@ -124,14 +137,28 @@ class XGBoostParametersConfig(BaseModel):
 class GrainConfig(BaseModel):
     """Per-grain run configuration.
 
-    A full, explicit parameter table per grain — no partial overrides — so
-    each grain's table pydantic-validates completely and nothing ever runs
-    half-configured. Grain labels carry the actual data columns they group
-    on (validated against the parquet schemas): pickup_point_ean_code,
-    pickup_point_product_concept, pickup_point_main_category.
+    ``xgboost_parameters`` is a full, explicit parameter table per grain — no
+    partial overrides — so each grain's table pydantic-validates completely
+    and nothing ever runs half-configured. When absent, the grain runs with
+    the default [model.xgboost_parameters] table. Grain labels carry the
+    actual data columns they group on (validated against the parquet
+    schemas): pickup_point_ean_code, pickup_point_product_concept,
+    pickup_point_main_category.
+
+    ``per_quantile`` holds per-quantile parameter overrides keyed by quantile
+    level, e.g. in TOML::
+
+        [model.per_grain.pickup_point_main_category.per_quantile."0.5"]
+        max_depth = 9
+
+    Values are plain dicts so any XGBoost kwarg can be set. They are merged
+    over the grain's table when (and only when) building a quantile model for
+    that grain; the builder always sets objective / quantile_alpha /
+    eval_metric itself afterwards.
     """
 
-    xgboost_parameters: XGBoostParametersConfig
+    xgboost_parameters: XGBoostParametersConfig | None = None
+    per_quantile: dict[float, dict[str, Any]] = Field(default_factory=dict)
 
 
 class ModelConfig(BaseModel):
@@ -197,6 +224,12 @@ class DataQualityConfig(BaseModel):
     # When empty, the most frequent raw spelling is used as the canonical form.
     name_aliases: dict[str, str] = Field(default_factory=dict)
 
+    # Daily-availability dashboard knobs (data_quality_dashboard asset).
+    availability_sellthrough_top_n: int = Field(default=15, gt=0)
+    availability_hotspot_top_n: int = Field(default=20, gt=0)
+    availability_hotspot_min_product_days: int = Field(default=30, ge=0)
+    availability_discount_top_categories: int = Field(default=10, gt=0)
+
 
 class HyperparameterSearchConfig(BaseModel):
     """Configuration for the overnight hyperparameter search asset."""
@@ -214,6 +247,15 @@ class HyperparameterSearchConfig(BaseModel):
     early_stopping_rounds: int | None = Field(default=50, gt=0)
     max_n_estimators: int = Field(default=5000, gt=0)
     params: dict[str, list[Any]] = Field(default_factory=dict)
+    # Logging verbosity during the search: log every Nth trial (1 = every
+    # trial); per-target/per-grain milestones and new best scores always log.
+    log_every_n_trials: int = Field(default=1, ge=1)
+    # Additionally log every fold's score and early-stopping best iteration.
+    log_fold_details: bool = False
+    # Optional run folder whose completed trials (trials.jsonl) should be
+    # reused instead of refitted when this run starts (resume after
+    # interruption). Empty = start fresh.
+    resume_from_dir: str = ""
 
     @field_validator("quantile_levels")
     @classmethod

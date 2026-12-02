@@ -79,6 +79,8 @@ def build_xgboost_model(grain: str | None = None, quantile: float | None = None)
 
     Per-grain parameter tables ([model.per_grain.<label>]) override the
     default [model.xgboost_parameters] when configured for the grain.
+    Per-quantile overrides ([model.per_grain.<label>.per_quantile."<q>"]) are
+    merged over the grain's table when building a quantile model for ``q``.
     When ``quantile`` is set, the objective switches to ``reg:quantileerror``
     with ``quantile_alpha`` so the model predicts that quantile of the
     conditional distribution instead of the conditional mean.
@@ -95,9 +97,18 @@ def build_xgboost_model(grain: str | None = None, quantile: float | None = None)
     """
     parameters = settings.model.xgboost_parameters.model_dump()
     per_grain = settings.model.per_grain
-    if grain is not None and grain in per_grain:
+    grain_cfg = per_grain.get(grain) if grain is not None else None
+    if grain_cfg is not None:
         # Full per-grain table overrides the default for this taxonomy only.
-        parameters = per_grain[grain].xgboost_parameters.model_dump()
+        if grain_cfg.xgboost_parameters is not None:
+            parameters = grain_cfg.xgboost_parameters.model_dump()
+        # Per-quantile winners (e.g. from the hyperparameter search) merge
+        # over the grain's table for this quantile model only.
+        if quantile is not None:
+            for q, q_overrides in grain_cfg.per_quantile.items():
+                if abs(float(q) - float(quantile)) < 1e-9:
+                    parameters.update(q_overrides)
+                    break
     if quantile is not None:
         parameters["objective"] = "reg:quantileerror"
         parameters["quantile_alpha"] = quantile

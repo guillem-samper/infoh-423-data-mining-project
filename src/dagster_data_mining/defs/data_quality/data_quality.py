@@ -812,58 +812,174 @@ def clean_product_reference(
 
 
 # ---------------------------------------------------------------------------
-# data_availability (unchanged logic, group_name added)
+# Daily availability — branch level, then product-day level
 # ---------------------------------------------------------------------------
+
+# Statuses describe what the data OBSERVES, not inferred customer demand:
+#   Unknown Stock              — stock fields were missing/imputed (data gap)
+#   No Stock                   — recorded zero starting stock that day
+#   No Sales / Stock Remaining — nothing sold, stock left at end of day
+#   Sold Out (Censored Demand) — sold > 0 and nothing left (demand may be higher)
+#   Sales with Stock Remaining — anything else
+AVAILABILITY_STATUS_ORDER = [
+    "Sales with Stock Remaining",
+    "No Sales / Stock Remaining",
+    "Sold Out (Censored Demand)",
+    "No Stock",
+    "Unknown Stock",
+]
+
+
+def _classify_availability_status(df: pd.DataFrame) -> pd.DataFrame:
+    """Add ``status`` and stock-integrity flags to an availability table.
+
+    Expects columns ``start_stock``, ``units_sold``, ``end_stock`` and
+    optionally ``stock_data_incomplete``. ``stock_unbalanced`` flags rows
+    where start != sold + end: cleaning caps sold/end at start but does not
+    force the balance, so such rows are flagged, not silently classified.
+    Zero starting stock is "No Stock" (a recorded zero), NOT missing data —
+    only rows whose stock values were imputed are "Unknown Stock".
+    """
+    out = df.copy()
+    out["stock_unbalanced"] = out["start_stock"] != out["units_sold"] + out["end_stock"]
+    if "stock_data_incomplete" in out.columns:
+        incomplete = out["stock_data_incomplete"].fillna(False).astype(bool)
+    else:
+        incomplete = pd.Series(False, index=out.index)
+    conditions = [
+        incomplete,
+        out["start_stock"] == 0,
+        (out["units_sold"] == 0) & (out["end_stock"] > 0),
+        (out["units_sold"] > 0) & (out["end_stock"] == 0),
+    ]
+    labels = [
+        "Unknown Stock",
+        "No Stock",
+        "No Sales / Stock Remaining",
+        "Sold Out (Censored Demand)",
+    ]
+    out["status"] = np.select(conditions, labels, default="Sales with Stock Remaining")
+    return out
+
+
+@asset(group_name="data_quality")
+def data_availability_branch(
+    context: AssetExecutionContext,
+    clean_product_snapshots: dict[str, Any],
+    clean_product_reference: dict[str, Any],
+) -> Output[pd.DataFrame]:
+    """Branch-level daily availability: one row per date x EAN x shop branch.
+
+    The cleaned snapshots are already unique on (snapshot_date, ean_code,
+    shop_branch), so this table renames the stock columns, carries the
+    ``stock_values_imputed`` flag over as ``stock_data_incomplete``,
+    classifies each branch-day, and enriches with product taxonomy.
+    Operational diagnosis (one branch sold out while another sold nothing)
+    needs this grain — the product-day aggregate hides it.
+    """
+    snap = clean_product_snapshots["data"]
+    ref = clean_product_reference["data"]
+    if "stock_values_imputed" in snap.columns:
+        incomplete = snap["stock_values_imputed"]
+    else:
+        incomplete = pd.Series(False, index=snap.index)
+    branch = pd.DataFrame(
+        {
+            "snapshot_date": snap["snapshot_date"],
+            "ean_code": snap["ean_code"],
+            "shop_branch": snap["shop_branch"],
+            "start_stock": snap["quantity_put_on_sale_start_of_day"],
+            "units_sold": snap["quantity_sold"],
+            "end_stock": snap["quantity_end_sales"],
+            "new_price": snap["new_price"],
+            "old_price": snap["old_price"],
+            "stock_data_incomplete": incomplete,
+        }
+    )
+    branch = _classify_availability_status(branch)
+    branch = branch.merge(
+        ref[["ean_code", "product_concept", "main_category"]], on="ean_code", how="left"
+    )
+    status_counts = {
+        f"status_{k}": int(v) for k, v in branch["status"].value_counts().items()
+    }
+    save_dataset_in_disk(df=branch, file_name="daily_availability_branch.parquet")
+    context.log.info(
+        "data_availability_branch: %d branch-days | %d branches, %d products | unbalanced=%d, unknown-stock=%d",
+        len(branch),
+        branch["shop_branch"].nunique(),
+        branch["ean_code"].nunique(),
+        int(branch["stock_unbalanced"].sum()),
+        int(branch["stock_data_incomplete"].sum()),
+    )
+    return Output(
+        value=branch,
+        metadata={
+            "total_branch_days": len(branch),
+            "branches": int(branch["shop_branch"].nunique()),
+            "products": int(branch["ean_code"].nunique()),
+            "unbalanced_branch_days": int(branch["stock_unbalanced"].sum()),
+            "unknown_stock_branch_days": int(branch["stock_data_incomplete"].sum()),
+            **status_counts,
+        },
+    )
 
 
 @asset(group_name="data_quality")
 def data_availability(
-    clean_product_snapshots: dict[str, Any],
-    clean_product_reference: dict[str, Any],
+    context: AssetExecutionContext,
+    data_availability_branch: pd.DataFrame,
 ) -> Output[pd.DataFrame]:
-    """Construct the daily product availability table to distinguish demand from stockouts.
+    """Product-day availability: one row per date x EAN, aggregated across branches.
 
-    Aggregates daily stock and sales per EAN, classifies daily operational status
-    (Missing Stock, Weak Demand, Sold Out, or Normal Sales), and enriches rows with
-    product taxonomy attributes. Takes the clean_* assets' dict outputs and uses
-    their "data" DataFrames.
+    Derived from ``data_availability_branch`` so both grains share one
+    classification implementation. Only product-days that EXIST in the
+    snapshots get a row: a product absent from the snapshots on a date has no
+    row here — that absence cannot be distinguished from the product not
+    being listed on the app that day, and is not evidence of unavailability.
     """
-    clean_product_snapshots = clean_product_snapshots["data"]
-    clean_product_reference = clean_product_reference["data"]
-    daily_availability = clean_product_snapshots.groupby(
+    branch = data_availability_branch
+    daily_availability = branch.groupby(
         ["snapshot_date", "ean_code"], as_index=False
     ).agg(
-        start_stock=("quantity_put_on_sale_start_of_day", "sum"),
-        units_sold=("quantity_sold", "sum"),
-        end_stock=("quantity_end_sales", "sum"),
+        start_stock=("start_stock", "sum"),
+        units_sold=("units_sold", "sum"),
+        end_stock=("end_stock", "sum"),
         avg_new_price=("new_price", "mean"),
         avg_old_price=("old_price", "mean"),
+        n_branches=("shop_branch", "nunique"),
+        stock_data_incomplete=("stock_data_incomplete", "any"),
+        product_concept=("product_concept", "first"),
+        main_category=("main_category", "first"),
     )
-
-    conditions = [
-        daily_availability["start_stock"] == 0,
-        (daily_availability["units_sold"] == 0) & (daily_availability["end_stock"] > 0),
-        (daily_availability["units_sold"] > 0) & (daily_availability["end_stock"] == 0),
-    ]
-    labels = ["Missing Stock", "Weak Demand", "Sold Out (Censored Demand)"]
-    daily_availability["status"] = np.select(conditions, labels, default="Normal Sales")
-
-    daily_availability = daily_availability.merge(
-        clean_product_reference[["ean_code", "product_concept", "main_category"]],
-        on="ean_code",
-        how="left",
-    )
+    daily_availability = _classify_availability_status(daily_availability)
 
     status_counts = {
         f"status_{k}": int(v)
         for k, v in daily_availability["status"].value_counts().items()
     }
     save_dataset_in_disk(df=daily_availability, file_name="daily_availability.parquet")
+    context.log.info(
+        "data_availability: %d product-days | %d products | unbalanced=%d, unknown-stock=%d",
+        len(daily_availability),
+        daily_availability["ean_code"].nunique(),
+        int(daily_availability["stock_unbalanced"].sum()),
+        int(daily_availability["stock_data_incomplete"].sum()),
+    )
 
     return Output(
         value=daily_availability,
         metadata={
             "total_daily_records": len(daily_availability),
+            "products": int(daily_availability["ean_code"].nunique()),
+            "date_min": str(daily_availability["snapshot_date"].min().date()),
+            "date_max": str(daily_availability["snapshot_date"].max().date()),
+            "unbalanced_product_days": int(
+                daily_availability["stock_unbalanced"].sum()
+            ),
+            "unknown_stock_product_days": int(
+                daily_availability["stock_data_incomplete"].sum()
+            ),
             **status_counts,
         },
     )
