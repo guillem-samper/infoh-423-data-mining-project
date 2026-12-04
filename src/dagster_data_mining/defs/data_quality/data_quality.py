@@ -80,6 +80,7 @@ ALLOWED_DATE_TYPES = {"DLC", "DDM"}
 #   info       — audit/reporting count only; the rule itself changes no row
 RULE_CATEGORY: dict[str, str] = {
     "duplicate_lines_removed": "removed",
+    "duplicate_ean_removed": "removed",
     "expired_dlc_removed": "removed",
     "expired_ddm_removed": "removed",
     "bad_price_removed": "removed",
@@ -113,12 +114,13 @@ CATEGORY_LABELS = {
 CATEGORY_COLORS = {
     "removed": "#b91c1c",
     "aggregated": "#d97706",
-    "corrected": "#2563eb",
+    "corrected": "#5f8b57",
     "info": "#6b7280",
 }
 
 _RULE_LABELS = {
     "duplicate_lines_removed": "duplicate order lines removed",
+    "duplicate_ean_removed": "duplicate EAN rows removed",
     "duplicate_keys_aggregated": "duplicate keys aggregated",
     "far_future_expiry_capped": "far-future expiry capped",
     "quantity_capped": "quantity capped",
@@ -320,7 +322,14 @@ def _dedup(
             df = df.drop(columns=["_valid"])
         df = df.drop(columns=["_q"])
     else:
+        if valid_mask is not None:
+            df = df.assign(_valid=valid_mask.astype(int)).sort_values(
+                "_valid", ascending=False, kind="stable"
+            )
         df = df.drop_duplicates(subset=keys, keep="first")
+        if valid_mask is not None:
+            kept_valid = df["_valid"].to_numpy()
+            df = df.drop(columns=["_valid"])
     return df.reset_index(drop=True), before - len(df), kept_valid
 
 
@@ -570,6 +579,16 @@ def clean_product_snapshots(
     # CONFLICTING metadata (expiry, type, prices, category) are then counted
     # and resolved explicitly with the group mode — aggregation must not
     # silently merge incompatible records.
+    # Flag missing stock BEFORE aggregating: summing turns missing values into 0.
+    stock_cols = [
+        "quantity_put_on_sale_start_of_day",
+        "quantity_sold",
+        "quantity_end_sales",
+    ]
+    df["_stock_missing"] = (
+        df[stock_cols].apply(pd.to_numeric, errors="coerce").isna().any(axis=1)
+    )
+
     key = ["snapshot_date", "ean_code", "shop_branch"]
     n_dup = int(df.duplicated(subset=key).sum())
     issues["duplicate_keys_aggregated"] = n_dup
@@ -586,6 +605,7 @@ def clean_product_snapshots(
     meta_cols = [c for c in df.columns if c not in key and c not in agg]
     for col in meta_cols:
         agg[col] = (col, "first")
+    agg["_stock_missing"] = ("_stock_missing", "max")
     df = (
         df.groupby(key, as_index=False, observed=True, dropna=False)
         .agg(**agg)
@@ -638,7 +658,7 @@ def clean_product_snapshots(
     start_raw = pd.to_numeric(df["quantity_put_on_sale_start_of_day"], errors="coerce")
     sold_raw = pd.to_numeric(df["quantity_sold"], errors="coerce")
     end_raw = pd.to_numeric(df["quantity_end_sales"], errors="coerce")
-    imputed_mask = start_raw.isna() | sold_raw.isna() | end_raw.isna()
+    imputed_mask = df.pop("_stock_missing").astype(bool)
     issues["missing_stock_values"] = int(imputed_mask.sum())
     issues["negative_start_stock_corrected"] = int((start_raw < 0).sum())
     issues["negative_sold_flagged"] = int((sold_raw < 0).sum())
@@ -732,6 +752,13 @@ def clean_product_reference(
     snap = raw_product_snapshots.copy()
     snap["ean_code"] = snap["ean_code"].astype("string").str.strip()
 
+    # One row per EAN (keep the most complete), otherwise the availability
+    # merge would multiply rows.
+    order = df.notna().sum(axis=1).sort_values(ascending=False, kind="stable").index
+    keep = ~df.loc[order].duplicated(subset=["ean_code"])
+    issues["duplicate_ean_removed"] = int((~keep).sum())
+    df = df.loc[keep[keep].index].sort_index().reset_index(drop=True)
+
     def _mode_lookup(col: str) -> pd.Series:
         if col not in snap.columns:
             return pd.Series(dtype="string")
@@ -821,10 +848,12 @@ def clean_product_reference(
 #   No Sales / Stock Remaining — nothing sold, stock left at end of day
 #   Sold Out (Censored Demand) — sold > 0 and nothing left (demand may be higher)
 #   Sales with Stock Remaining — anything else
+# "No Sales / Stock Unaccounted": nothing sold, yet no stock left.
 AVAILABILITY_STATUS_ORDER = [
     "Sales with Stock Remaining",
     "No Sales / Stock Remaining",
     "Sold Out (Censored Demand)",
+    "No Sales / Stock Unaccounted",
     "No Stock",
     "Unknown Stock",
 ]
@@ -849,14 +878,16 @@ def _classify_availability_status(df: pd.DataFrame) -> pd.DataFrame:
     conditions = [
         incomplete,
         out["start_stock"] == 0,
-        (out["units_sold"] == 0) & (out["end_stock"] > 0),
+        (out["units_sold"] <= 0) & (out["end_stock"] > 0),
         (out["units_sold"] > 0) & (out["end_stock"] == 0),
+        (out["units_sold"] <= 0) & (out["end_stock"] == 0),
     ]
     labels = [
         "Unknown Stock",
         "No Stock",
         "No Sales / Stock Remaining",
         "Sold Out (Censored Demand)",
+        "No Sales / Stock Unaccounted",
     ]
     out["status"] = np.select(conditions, labels, default="Sales with Stock Remaining")
     return out
