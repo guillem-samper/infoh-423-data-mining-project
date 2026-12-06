@@ -451,6 +451,7 @@ def clean_customers(
         issues["far_future_expiry_capped"],
         n_capped,
     )
+    save_dataset_in_disk(df=df_clean, file_name="clean_customers.parquet")
 
     return Output(
         value={"data": df_clean, "issues": issues},

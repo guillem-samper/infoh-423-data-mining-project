@@ -1,95 +1,100 @@
-# Products bought together
+# Products Bought Together: Task 1
 
-This standalone analysis mines directional association rules from distinct
-items in validated customer-order baskets. Edit the `AnalysisConfig` defaults
-in [run.py](run.py), then run from the project root:
+## Task 3: Dagster and dashboard
 
-```powershell
-.\.venv\Scripts\python.exe -m analysis.products_bought_together.run
-```
-
-The configured customer orders, product reference and product snapshots are
-raw Parquet inputs. Paths are absolute or relative to the project root.
-The runner stages and verifies one output before replacing
-`data/processed/pbt_rules.parquet`; it does not delete other files. The
-output contains product identifiers and labels, but no direct customer or
-order identifiers. Treat it as confidential.
-
-## Settings
-
-The only persistent analysis configuration is in `run.py`:
-
-- Input and output paths; half-open training and validation date ranges.
-  The ranges may be in either chronological order, but must not overlap.
-  Gaps and data outside either range are allowed. Each period must contain
-  eligible baskets, so recent training can be compared with an earlier
-  validation period.
-- Taxonomy levels (`product_ean`, `product_concept`, `main_category`) and
-  final itemset lengths (2, 3 and 4). Shorter subsets needed for metrics are
-  still mined even when their output length is disabled.
-- Independently enabled minimum joint count, confidence and lift. Defaults
-  are count >= 50, confidence >= 0.1 and lift > 1.0. Disabling the count
-  threshold mines down to one occurrence and can be very expensive.
-- `filter_validation`: optionally require enabled practical thresholds in
-  validation. The validation count floor is
-  `ceil(training minimum count * validation baskets / training baskets)`.
-- `use_fisher`, `use_by` and `significance_alpha`: enable one-sided Fisher
-  testing and optionally Benjamini-Yekutieli correction. Enabled tests filter
-  at alpha; BY without Fisher is invalid. With Fisher off, test fields are
-  null. Untestable hypotheses do not pass an enabled test.
-- DLC and DDM expiry, discounted-price and positive-quantity filters, and
-  the DDM grace period. Order/product keys, valid dates, basket identity,
-  exact support recounting and output privacy remain mandatory.
-- Missing-category imputation, snapshot history (`all` or `training`),
-  EAN-label policy (`unique_mode` or `none`), snapshot scan batch size,
-  and ranking metrics with ascending/descending directions. Category
-  imputation fills missing main categories only when snapshots agree on
-  exactly one category for an EAN. `unique_mode` labels EANs with a unique
-  most-frequent nonempty snapshot name; ties and missing names are unlabeled.
-  `none` omits EAN product-name labels; other taxonomy labels are unchanged.
-
-The default snapshot history uses **all** observations, including validation
-dates. `training` restricts category and name observations to dates before
-the end of training. This cutoff can reduce leakage when validation follows
-training, but it does not guarantee a point-in-time product reference. If
-validation precedes training, the training cutoff can include snapshots from
-the validation period; use of snapshot-derived taxonomy or labels is therefore
-not validation-time point-in-time.
-
-## Output and interpretation
-
-The output contains JSON rule sides and labels, rank, training and pooled
-validation counts and metrics, validation status, significance evidence,
-period boundaries and a serialized configuration. Training columns use the
-`training_` prefix; validation columns use `validation_`. Ranks are within
-each taxonomy level and itemset length, assigned before validation and
-significance filtering. An empty result retains the same typed schema.
-
-Fisher's hypothesis family contains unique unordered partitions across all
-training-selected rules and enabled levels and lengths, before practical
-validation filtering. Reverse directions share a hypothesis. Untestable
-partitions remain in the BY family with correction input one.
-
-The current validation period and all-history taxonomy were previously
-examined, so results are exploratory, not an untouched test. Fisher assumes
-appropriate independent baskets; BY cannot fix invalid p-values from
-dependent baskets. Association does not establish causation or business
-impact. Monthly and stock/price evidence and the former separate prospective
-freeze workflow are no longer produced.
-
-The schema and default row selection differ from the former
-`pbt_rules.parquet`: update downstream readers and rerun before treating an
-old file as current. Other legacy output files are not regenerated.
-
-## Tests and archived notebook
+Install the project with its development and forecasting dependencies, then run Dagster and the dashboard in separate terminals from the project root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s analysis\products_bought_together\tests -v
+.\.venv\Scripts\python.exe -m pip install -e ".[forecasting]" dagster-dg-cli dagster-webserver
+.\.venv\Scripts\dg.exe dev
 ```
 
-The [earlier analysis notebook](../../knowledge/products_bought_together.ipynb)
-documents the former multi-phase workflow and depends on modules and APIs not
-included in the current standalone analysis. It is not a runnable guide to this
-pipeline; use the runner above for the current workflow. See the
-[glossary](glossary.md) and
-[historical report](../../documentation/5.products_bought_together.md).
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run src\dagster_data_mining\defs\product_associations\dashboard.py
+```
+
+After changing the dashboard's imported Python modules, restart the Streamlit server so it loads the new module definitions. A running server can otherwise retain an older module and report an import error even when the symbol exists on disk.
+
+In Dagster, materialize the shared `raw_customers`, `raw_product_reference`, `raw_product_snapshots`, and `clean_customers` assets first, then manually materialize `mine_associations` or launch `mine_product_associations`. The mining configuration defaults to [the production configuration](../../src/dagster_data_mining/defs/product_associations/config.yaml); override `config_path` in the asset configuration for another YAML file. There is no automatic mining schedule. The asset saves a new complete, versioned directory under `data/processed/products_bought_together` and records its path and counts in Dagster. Set `DAGSTER_HOME` to an existing persistent directory before starting Dagster if run history and the default asset IO manager's data should survive restarts; otherwise `dg dev` uses temporary storage and the upstream assets must be materialized again after restarting.
+
+To run evaluations, launch `evaluate_association_rules` or `evaluate_recommendations` in Dagster with the selected mining directory:
+
+```yaml
+ops:
+	evaluate_rules: # use evaluate_recommender for the recommender job
+		config:
+			rule_dir: 'C:/path/to/data/processed/products_bought_together/<run>'
+```
+
+Rule evaluation saves under `rule_evaluations/`; recommender evaluation saves under `task2/`. Each job logs an asset materialization with the output path and selected rule run; these independently selected artifacts do not imply a dependency on the most recent mining materialization. Recommender evaluation settings are in [the production evaluation configuration](../../src/dagster_data_mining/defs/product_associations/recommender_config.yaml). Evaluation is manual and never changes frozen training rules. The 2026 test period was previously examined and is not an untouched holdout. Full-data mining and evaluation can exhaust memory, especially with the default 1,000 bootstrap samples.
+
+Popularity is counted once during mining and saved in the selected run's training catalogue. There is no daily popularity refresh. Current stock and stock-dependent backfill remain disabled.
+
+In the dashboard, choose a completed mining run, then browse the main rule measures or build a basket of up to ten products and concepts by name or EAN. Choose the recommendation intent, method and output type before generating a view. Only the requested view is computed in a separate process, and the first ten results are displayed. Searching again, changing the basket or settings, or navigating away cancels the active process and clears its result. A 90-second watchdog terminates abandoned workers and removes temporary files. Dashboard requests do not appear in Dagster run history. The independent Dagster recommendation job still generates all six lists in memory.
+
+Older runs without a saved catalogue reconstruct it from current raw inputs. Only the recorded training basket count can be checked; matching input contents and the static reference's historical provenance cannot be verified. New runs save the training catalogue and taxonomy; their input contents are not fingerprinted either. Direct product-to-own-concept rules in legacy runs are removed when displayed or recommended without modifying their files. Old evaluations reflect the previous policy.
+
+Validate the integration with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/product_associations analysis/products_bought_together/test_task1.py analysis/products_bought_together/test_task2.py tests/data_quality/test_clean_customers.py
+```
+
+## Task 1: Analysis command
+
+Run from the repository root in PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe analysis\products_bought_together\run_task1.py
+```
+
+Use `--config <path>` to select a YAML configuration, or `--output-root <path>` to choose an output directory. Settings and defaults are in [config.yaml](config.yaml). Each run creates a new timestamped directory under `data/processed/products_bought_together/`; it does not overwrite prior rule runs. The shared cleaning assets also write their normal `clean_customers.parquet` and `clean_product_reference.parquet` outputs in `data/processed`.
+
+The analysis command requires the repository environment and the tested statistical helpers in [products_bought_together_2/src/pbt](../products_bought_together_2/src/pbt). The Dagster package contains its own copies of the required helpers. Available memory is checked against `minimum_available_gib` before loading data and before intensive mining. The default is currently `0.0` to disable the preflight floor for the requested run; the full-data workload can still exhaust system memory.
+
+Outputs in each run directory:
+
+| File | Contents |
+| --- | --- |
+| `full_rules.parquet` | Directed positive-association rules, including same-parent pairs at the same level but excluding direct product-to-own-concept pairs; scored by directional confidence. |
+| `interesting_rules.parquet` | Directed product, concept, and category rules with their composite score and clearest-level mapping. |
+| `clearest_rules.parquet` | One actual rule at the most general verified clear level per combination. |
+| `item_cosine.parquet` | Every observed unordered product and concept pair, including one-user pairs, with exact cosine and counts. |
+| `training_candidates.parquet` | Pair-level evidence, test-family q-values, component percentiles, eligibility and clear-level flags. |
+| `catalogue.parquet`, `taxonomy.parquet`, `ancestors.parquet` | Frozen training popularity, names, and taxonomy. |
+| `evaluation_full_rules.parquet`, `evaluation_interesting_rules.parquet` | Frozen rules with test measures, directional predictive gain, bootstrap intervals, and persistence. |
+| `evaluation_summary.parquet` | Test lift agreement, persistence and top-K comparison by level and rule set. |
+| `level_comparison.parquet` | Coverage, FDR survival, stability, distinct rules and redundancy by taxonomy level. |
+| `sensitivity.parquet` | Comparisons for support, R, and removing single-product baskets. |
+| `manifest.json` | Configuration, windows, output counts, provenance and decisions. |
+
+Run the focused checks from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q analysis/products_bought_together/test_task1.py tests/data_quality/test_clean_customers.py
+```
+
+The detailed statistical definitions, interpretation and limitations are in [the workstream documentation](../../documentation/5.products_bought_together.md). A successful synthetic test does not imply that a full-data run has been completed.
+
+## Task 2: Recommender
+
+Choose a completed Task 1 run directory, then search its reconstructed catalogue or request recommendations. Identifiers are entered explicitly as `product:EAN` or `concept:NAME`; search shows valid identifiers, including known products not sold in training.
+
+```powershell
+$run = 'data/processed/products_bought_together/<task1-run>'
+.\.venv\Scripts\python.exe analysis\products_bought_together\run_task2.py --rule-run $run --search 'apple'
+.\.venv\Scripts\python.exe analysis\products_bought_together\run_task2.py --rule-run $run --item 'product:<EAN>' --item 'concept:<CONCEPT>'
+```
+
+The command saves six complete ranked lists under a new `data/processed/products_bought_together/task2/` run: `rule_product.parquet`, `rule_concept.parquet`, `interesting_product.parquet`, `interesting_concept.parquet`, `cosine_product.parquet`, and `cosine_concept.parquet`. Select the rule or cosine file for the most-likely view; interestingness is always rule-based. Scores are labeled as confidence, interestingness or cosine, and the winning supporting rule or cosine evidence and catalogue metadata are retained. Popularity rows have `source=backfill`, no rule score, and `stock_verified=false`. `--no-backfill` disables fill; `--top-k` changes its target (default 10). Scored lists are not truncated to ten. `--evaluation-run <evaluation-directory>` applies that matching evaluation's separately tuned product and concept cosine thresholds; alternatively, `--cosine-min-cooccurrence` sets one shared manual threshold. Without either, the threshold is 1.
+
+Only explicitly entered typed items are antecedents. Outputs exclude those items, products belonging to a selected concept, and concepts containing a selected product; this also applies to popularity backfill. Known but training-unseen inputs may be entered; they have no training rule and can use unfiltered training-popularity backfill. A current stock feed is unavailable: `--current-stock` fails explicitly, and neither live stock filtering nor stock-dependent backfill is enabled.
+
+Evaluate using the periods recorded in the chosen Task 1 manifest:
+
+```powershell
+.\.venv\Scripts\python.exe analysis\products_bought_together\run_task2.py --rule-run $run --evaluate
+.\.venv\Scripts\python.exe -m pytest -q analysis/products_bought_together/test_task1.py analysis/products_bought_together/test_task2.py tests/data_quality/test_clean_customers.py
+```
+
+Evaluation settings are in [task2_config.yaml](task2_config.yaml), including cutoffs, validation grid, bootstrap count and an available-memory preflight. The memory floor is currently disabled (`0.0`); full-data evaluation can exhaust available memory. The shared cleaning assets write their normal processed outputs. Full-data evaluation can be expensive. The new evaluation run contains `cosine_tuning.parquet`, `evaluation_metrics.parquet`, `evaluation_differences.parquet`, `evaluation_query_coverage.parquet`, `evaluation_item_coverage.parquet`, `evaluation_counts.parquet`, and `manifest.json`. If a stock regime has no covered queries, its counts are recorded and its metric rows are absent. See the workstream documentation for definitions and caveats.

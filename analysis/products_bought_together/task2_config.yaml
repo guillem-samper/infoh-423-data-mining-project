@@ -1,0 +1,6 @@
+cutoffs: [3, 5, 10, 15, 20]
+headline_k: 10
+cosine_min_cooccurrence: [1, 2, 5, 10, 20, 30]
+bootstrap_resamples: 1000
+seed: 42
+minimum_available_gib: 0.0

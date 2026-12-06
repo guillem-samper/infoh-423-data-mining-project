@@ -1,0 +1,148 @@
+<!doctype html>
+<!--
+Provide the searchable product and concept basket control for the dashboard.
+Functions: sendComponentEvent, resizeComponent, handleSearchInput,
+createSelectedButton, removeItem, createOptionButton, addItem, handleRender.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px sans-serif; color: #242927; }
+  .selected { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip { max-width: 100%; overflow-wrap: anywhere; text-align: left; border: 1px solid #c9d7d1; background: #f3f8f6; border-radius: 4px; padding: 5px 8px; color: #174e42; cursor: pointer; }
+  input { width: 100%; padding: 10px 12px; border: 1px solid #aeb9b5; border-radius: 4px; font-size: 15px; outline-color: #207462; }
+  .options { max-height: 230px; overflow-y: auto; border: 1px solid #d5ddda; border-top: 0; }
+  .option { width: 100%; display: flex; align-items: center; gap: 9px; text-align: left; background: white; border: 0; border-bottom: 1px solid #edf1ef; padding: 9px 12px; cursor: pointer; font-size: 14px; }
+  .option:hover, .option:focus { background: #eff7f4; }
+  .option span:last-child { overflow-wrap: anywhere; min-width: 0; }
+  .dot { width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%; background: #207462; }
+  .concept .dot { background: #b76132; }
+  .hint { color: #5d6863; padding: 8px 0; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="selected" id="selected"></div>
+<input id="search" type="search" placeholder="Search by name or EAN" aria-label="Search products and concepts" autocomplete="off">
+<div id="options" class="options" hidden></div>
+<div class="hint">Green: product &nbsp; | &nbsp; Orange: concept &nbsp; | &nbsp; <span id="count"></span></div>
+<script>
+  // -------------------------------------------------------------------------------------- Component state
+
+  const search = document.getElementById('search');
+  const options = document.getElementById('options');
+  const selected = document.getElementById('selected');
+  let sequence = 0;
+  let latestQuery = '';
+  // -------------------------------------------------------------------------------------- Streamlit communication
+
+  /**
+   * Send a basket event to Streamlit.
+   * @param {string} type Event type.
+   * @param {string} value Search text or item identifier.
+   * @returns {void} Posts the event with the current query and unique sequence.
+   */
+  function sendComponentEvent(type, value) {
+    window.parent.postMessage({isStreamlitMessage: true, type: 'streamlit:setComponentValue', value: {type, value, query: search.value, sequence: Date.now() + '-' + (++sequence)}, dataType: 'json'}, '*');
+  }
+
+  /**
+   * Resize the component to fit its content.
+   * @returns {void} Posts the current document height to Streamlit.
+   */
+  function resizeComponent() {
+    window.parent.postMessage({isStreamlitMessage: true, type: 'streamlit:setFrameHeight', height: document.body.scrollHeight + 4}, '*');
+  }
+
+  // -------------------------------------------------------------------------------------- Basket interaction
+
+  /**
+   * Send a changed search query.
+   * @returns {void} Hides stale options, reports the query and resizes the component.
+   */
+  function handleSearchInput() {
+    latestQuery = search.value;
+    options.hidden = true;
+    sendComponentEvent('search', search.value);
+    resizeComponent();
+  }
+
+  /**
+   * Create a removable selected-item button.
+   * @param {object} item Selected item identifier and label.
+   * @returns {HTMLButtonElement} Button that reports a removal when clicked.
+   */
+  function createSelectedButton(item) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip';
+    chip.textContent = item.label + '  ×';
+    chip.setAttribute('aria-label', 'Remove ' + item.label);
+    /**
+     * Remove the selected item.
+     * @returns {void} Reports the item's identifier to Streamlit.
+     */
+    function removeItem() {
+      sendComponentEvent('remove', item.id);
+    }
+    chip.onclick = removeItem;
+    return chip;
+  }
+
+  /**
+   * Create a search-result button.
+   * @param {object} item Result identifier, type and label.
+   * @returns {HTMLButtonElement} Color-coded button that adds the result.
+   */
+  function createOptionButton(item) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'option ' + item.kind;
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const label = document.createElement('span');
+    label.textContent = item.label;
+    button.append(dot, label);
+    /**
+     * Add the chosen item.
+     * @returns {void} Clears the query and reports the selection to Streamlit.
+     */
+    function addItem() {
+      search.value = '';
+      latestQuery = '';
+      options.hidden = true;
+      sendComponentEvent('add', item.id);
+      resizeComponent();
+    }
+    button.onclick = addItem;
+    return button;
+  }
+
+  /**
+   * Render basket state and matching options from Streamlit.
+   * @param {MessageEvent} event Streamlit render message.
+   * @returns {void} Updates selected items, options and component height.
+   */
+  function handleRender(event) {
+    if (event.data.type !== 'streamlit:render') return;
+    const args = event.data.args;
+    if (args.query !== latestQuery && document.activeElement !== search) { search.value = args.query; latestQuery = args.query; }
+    selected.replaceChildren();
+    for (const item of args.selected) selected.appendChild(createSelectedButton(item));
+    document.getElementById('count').textContent = args.selected.length + ' / 10 selected';
+    options.replaceChildren();
+    if (args.query && args.query === search.value) {
+      for (const item of args.options) options.appendChild(createOptionButton(item));
+      options.hidden = args.options.length === 0;
+    } else { options.hidden = true; }
+    resizeComponent();
+  }
+
+  search.addEventListener('input', handleSearchInput);
+  window.addEventListener('message', handleRender);
+  window.parent.postMessage({isStreamlitMessage: true, type: 'streamlit:componentReady', apiVersion: 1}, '*');
+  resizeComponent();
+</script>
+</body>
+</html>
