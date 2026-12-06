@@ -2,20 +2,18 @@
 
 PIPELINE LAYOUT — how to read this file
 ---------------------------------------
-Functions whose docstring starts with "PIPELINE STAGE" are the pipeline's
-stages; each is the natural unit for the future Dagster migration, where it
-becomes an asset body and the file I/O at the intake/output stages moves
-into Dagster IO managers:
+Functions whose docstring starts with "PIPELINE STAGE" are reusable stages.
+The Dagster assets in ``assets.py`` connect the shared raw-data assets to
+these stages, while ``run_forecast_pipeline`` remains a standalone runner:
 
-    STAGE 1  load_inputs         paths       -> (orders, reference)
-    STAGE 2  prepare_lines       orders      -> (lines, audit)
-    STAGE 3  build_daily_sales   lines       -> daily_sales
-    STAGE 4  evaluate_all_grains daily_sales -> GrainResults
-    STAGE 5  build_audit + write_outputs     results -> audit + files
+    STAGE 1  shared raw assets               -> orders, reference
+    STAGE 2  prepare_lines                   -> lines, audit
+    STAGE 3  build_daily_sales               -> daily_sales
+    STAGE 4  evaluate_all_grains             -> forecasts, metrics, figures
+    STAGE 5  build_audit + write_outputs     -> audit + files
 
 Stages 2-4 are pure: pandas objects in, pandas objects out, no filesystem
-and no global state. `run_forecast_pipeline` is the orchestrator and only
-sequences the stages.
+and no global state.
 """
 
 import json
@@ -54,9 +52,8 @@ FORECAST_GRAINS = list(settings.forecasting.forecast_grains)
 
 # ---------------------------------------------------------------------------
 # PIPELINE STAGE 1 — intake
-# Gets its own function (rather than living inline in run_forecast_pipeline)
-# so it can become a standalone Dagster asset later; only this stage touches
-# input files.
+# Used by the standalone runner. Dagster uses the shared raw-ingestion assets
+# instead, so input files are loaded once and represented in the asset graph.
 # ---------------------------------------------------------------------------
 
 
@@ -102,7 +99,7 @@ def prepare_lines(
 
 # ---------------------------------------------------------------------------
 # PIPELINE STAGE 3 — daily aggregation
-# Pure: DataFrame in, DataFrame out. Future Dagster asset: daily_sales.
+# Pure: DataFrame in, DataFrame out. Used by the Dagster daily-sales asset.
 # ---------------------------------------------------------------------------
 
 
@@ -116,8 +113,7 @@ def build_daily_sales(
 # ---------------------------------------------------------------------------
 # PIPELINE STAGE 4 — per-grain evaluation
 # Pure: takes daily_sales plus the run configuration, returns everything the
-# report stage needs. Future Dagster asset: one asset per grain, or this whole
-# function as a single dynamic-partition asset.
+# report stage needs. The Dagster results asset calls this per configured grain.
 # ---------------------------------------------------------------------------
 
 
@@ -278,7 +274,7 @@ def resolve_grains(
 
 # ---------------------------------------------------------------------------
 # PIPELINE STAGE 5a — audit summary
-# Pure: merges preparation counts with run-outcome keys. Future Dagster asset.
+# Pure: merges preparation counts with run-outcome keys for the Dagster run.
 # ---------------------------------------------------------------------------
 
 
@@ -311,9 +307,8 @@ def build_audit(
 
 # ---------------------------------------------------------------------------
 # PIPELINE STAGE 5b — outputs
-# This is the pipeline's only output-side file I/O. When migrating to Dagster,
-# everything in here moves into IO managers; the stage function then only
-# hands over the DataFrames.
+# This is the pipeline's output-side file I/O. The Dagster results asset calls
+# it to publish portable tables, charts, and an audit summary.
 # ---------------------------------------------------------------------------
 
 
