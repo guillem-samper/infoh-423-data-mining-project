@@ -1,0 +1,33 @@
+windows:
+  tuning_start: '2024-12-02'
+  tuning_end: '2025-09-30'
+  validation_start: '2025-10-01'
+  validation_end: '2025-12-31'
+  final_start: '2024-12-02'
+  final_end: '2025-12-31'
+  test_start: '2026-01-01'
+  test_end: '2026-08-31'
+
+min_baskets: 30
+min_users: 15
+fdr: 0.05
+is_lambda: 20
+r_factor: 1.1
+minimum_adjusted_lift_lower: 1.1
+minimum_retention: 0.5
+basket_size_bins: [1, 2, 3, 4, 5, 6, 8, 11, 16, 26]
+date_sensitivity_top_items: 60
+date_sensitivity_enabled: true
+sensitivity_enabled: true
+bootstrap_resamples: 1000
+bootstrap_chunk: 100
+seed: 42
+top_k: [10, 25, 50, 100, 200]
+sensitivity_r: [1.0, 1.05, 1.1, 1.2, 1.5]
+minimum_available_gib: 0.0
+weights:
+  strength: 0.30
+  stability: 0.25
+  materiality: 0.20
+  balance: 0.20
+  significance: 0.05

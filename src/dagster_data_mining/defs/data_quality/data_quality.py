@@ -60,7 +60,7 @@ def clean_customers(raw_customers: pd.DataFrame) -> Output[pd.DataFrame]:
     # Filter dataset to keep only valid orders
     df_clean = df[valid_dlc & valid_ddm & valid_price_qty].copy()
 
-    save_dataset_in_disk(df=df, file_name="clean_customers.parquet")
+    save_dataset_in_disk(df=df_clean, file_name="clean_customers.parquet")
 
     return Output(
         value=df_clean,

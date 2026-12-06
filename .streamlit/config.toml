@@ -1,0 +1,13 @@
+[server]
+disconnectedSessionTTL = 1
+address = "127.0.0.1"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#b44b30"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#eef3f1"
+textColor = "#1c2927"
