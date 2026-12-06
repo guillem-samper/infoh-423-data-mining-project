@@ -465,6 +465,7 @@ def evaluate_pipeline(orders: pd.DataFrame, reference: pd.DataFrame, snapshots: 
     from task1 import build_basket_tables, build_taxonomy
     from task1_mining import build_cosine_pairs
     from run_task1 import build_period_views, check_available_memory
+    from dagster import build_asset_context
     from dagster_data_mining.defs.data_quality.data_quality import clean_product_reference
 
     cutoffs = sorted(set(settings["cutoffs"]))
@@ -474,7 +475,7 @@ def evaluate_pipeline(orders: pd.DataFrame, reference: pd.DataFrame, snapshots: 
     check_available_memory(settings["minimum_available_gib"])
     windows = manifest["configuration"]["windows"]
     snapshot_dates = pd.to_datetime(snapshots["snapshot_date"]).dt.normalize()
-    tuning_reference = clean_product_reference(reference, snapshots.loc[snapshot_dates <= pd.Timestamp(windows["tuning_end"])]).value
+    tuning_reference = clean_product_reference(build_asset_context(), reference, snapshots.loc[snapshot_dates <= pd.Timestamp(windows["tuning_end"])]).value["data"]
     tuning_taxonomy, tuning_ancestors = build_taxonomy(tuning_reference)
     tuning_views, _, tuning_items = build_period_views(orders, tuning_taxonomy, tuning_ancestors, windows["tuning_start"], windows["tuning_end"])
     tuning_orders = orders.loc[orders["order_date"].between(pd.Timestamp(windows["tuning_start"]), pd.Timestamp(windows["tuning_end"]))]

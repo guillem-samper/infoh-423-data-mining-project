@@ -18,12 +18,13 @@ import numpy as np
 import pandas as pd
 import psutil
 import yaml
+from dagster import build_asset_context
 
 from task1 import build_basket_tables, build_taxonomy
 from task1_mining import assign_clearest_levels, build_cosine_pairs, build_directed_rules, build_level_views, calculate_ancestor_lift, calculate_candidate_scores, mine_level_candidates
 from task1_evaluation import calculate_sensitivity, evaluate_candidates, summarize_evaluation, summarize_levels
 from task2 import build_catalogue
-from pbt.validate import resample_weights
+from dagster_data_mining.defs.product_associations.pbt.validate import resample_weights
 from dagster_data_mining.defs.data_quality.data_quality import clean_customers, clean_product_reference
 from dagster_data_mining.defs.shared.raw_ingestion import DataPaths, raw_customers, raw_product_reference, raw_product_snapshots
 
@@ -112,7 +113,7 @@ def load_clean_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         Clean customer orders, raw product reference, and raw snapshots.
     """
     paths = DataPaths()
-    orders = clean_customers(raw_customers(paths)).value
+    orders = clean_customers(build_asset_context(), raw_customers(paths)).value["data"]
     return orders, raw_product_reference(paths), raw_product_snapshots(paths)
 
 
@@ -213,8 +214,8 @@ def run_pipeline(orders: pd.DataFrame, reference: pd.DataFrame, snapshots: pd.Da
     check_available_memory(configuration["minimum_available_gib"])
     windows = configuration["windows"]
     dates = pd.to_datetime(snapshots["snapshot_date"]).dt.normalize()
-    tuning_reference = clean_product_reference(reference, snapshots.loc[dates <= pd.Timestamp(windows["tuning_end"])]).value
-    final_reference = clean_product_reference(reference, snapshots.loc[dates <= pd.Timestamp(windows["final_end"])]).value
+    tuning_reference = clean_product_reference(build_asset_context(), reference, snapshots.loc[dates <= pd.Timestamp(windows["tuning_end"])]).value["data"]
+    final_reference = clean_product_reference(build_asset_context(), reference, snapshots.loc[dates <= pd.Timestamp(windows["final_end"])]).value["data"]
     tuning_taxonomy, tuning_ancestors = build_taxonomy(tuning_reference)
     taxonomy, ancestors = build_taxonomy(final_reference)
     tuning_views, tuning_baskets, _ = build_period_views(orders, tuning_taxonomy, tuning_ancestors, windows["tuning_start"], windows["tuning_end"])

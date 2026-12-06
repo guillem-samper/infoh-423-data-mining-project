@@ -50,7 +50,7 @@ Run from the repository root in PowerShell:
 
 Use `--config <path>` to select a YAML configuration, or `--output-root <path>` to choose an output directory. Settings and defaults are in [config.yaml](config.yaml). Each run creates a new timestamped directory under `data/processed/products_bought_together/`; it does not overwrite prior rule runs. The shared cleaning assets also write their normal `clean_customers.parquet` and `clean_product_reference.parquet` outputs in `data/processed`.
 
-The analysis command requires the repository environment and the tested statistical helpers in [products_bought_together_2/src/pbt](../products_bought_together_2/src/pbt). The Dagster package contains its own copies of the required helpers. Available memory is checked against `minimum_available_gib` before loading data and before intensive mining. The default is currently `0.0` to disable the preflight floor for the requested run; the full-data workload can still exhaust system memory.
+The analysis command requires the repository environment and the statistical helpers in the Dagster product-associations package. Available memory is checked against `minimum_available_gib` before loading data and before intensive mining. The default is currently `0.0` to disable the preflight floor for the requested run; the full-data workload can still exhaust system memory.
 
 Outputs in each run directory:
 

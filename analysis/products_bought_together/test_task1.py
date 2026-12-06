@@ -12,7 +12,7 @@ import pytest
 from task1 import build_basket_tables, build_taxonomy, calculate_composite, calculate_retention
 from task1_mining import assign_clearest_levels, build_cosine_pairs, build_directed_rules, build_level_views, calculate_ancestor_lift, calculate_candidate_scores, mine_level_candidates
 from task1_evaluation import evaluate_candidates, summarize_evaluation, summarize_levels
-from pbt.validate import resample_weights
+from dagster_data_mining.defs.product_associations.pbt.validate import resample_weights
 from dagster_data_mining.load_config import settings
 from run_task1 import load_configuration, run_pipeline
 from pathlib import Path

@@ -831,8 +831,8 @@ def clean_product_reference(
         len(df),
         issues["missing_category_before"],
         issues["missing_category_after"],
-        issues["bio_imputed_true"],
-        issues["bio_left_missing"],
+        issues.get("bio_imputed_true", 0),
+        issues.get("bio_left_missing", 0),
         issues["missing_concept_after"],
         issues.get("unit_quantity_outliers_capped", 0),
     )

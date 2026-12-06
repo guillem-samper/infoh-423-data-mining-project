@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pandas as pd
 import yaml
+from dagster import build_asset_context
 
 from run_task1 import ROOT, check_available_memory, load_clean_inputs, validate_configuration
 from task1 import build_basket_tables, build_taxonomy
@@ -65,7 +66,7 @@ def prepare_inputs(orders: pd.DataFrame, reference: pd.DataFrame, snapshots: pd.
         Catalogue, taxonomy, concept ancestors and training item presences.
     """
     dates = pd.to_datetime(snapshots["snapshot_date"]).dt.normalize()
-    cleaned_reference = clean_product_reference(reference, snapshots.loc[dates <= pd.Timestamp(end)]).value
+    cleaned_reference = clean_product_reference(build_asset_context(), reference, snapshots.loc[dates <= pd.Timestamp(end)]).value["data"]
     taxonomy, ancestors = build_taxonomy(cleaned_reference)
     training = orders.loc[orders["order_date"].between(pd.Timestamp(start), pd.Timestamp(end))]
     if training.empty:
