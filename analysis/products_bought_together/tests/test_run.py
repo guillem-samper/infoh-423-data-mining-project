@@ -16,7 +16,10 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from analysis.products_bought_together.outputs import RULE_SCHEMA, write_rules
-from analysis.products_bought_together.run import AnalysisConfig, run_configured_analysis
+from analysis.products_bought_together.run import (
+    AnalysisConfig,
+    run_configured_analysis,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +181,9 @@ class AnalysisRunTests(unittest.TestCase):
             RULE_SCHEMA,
         )
         self.assertFalse({"order_id", "user_id"} & set(rules.columns))
-        self.assertEqual(json.loads(row.configuration)["output_directory"], str(self.output))
+        self.assertEqual(
+            json.loads(row.configuration)["output_directory"], str(self.output)
+        )
 
     def test_recent_training_with_past_validation(self):
         """Allow training to follow the validation period chronologically.
@@ -243,11 +248,15 @@ class AnalysisRunTests(unittest.TestCase):
         Returns:
             None.
         """
-        _, all_rules = self.run_rules(use_fisher=True, use_by=True, filter_validation=False)
+        _, all_rules = self.run_rules(
+            use_fisher=True, use_by=True, filter_validation=False
+        )
         self.assertFalse(all_rules.empty)
         self.assertTrue(all_rules.adjusted_p_value.le(0.05).all())
         self.assertTrue(all_rules.family_size.gt(0).all())
-        _, validated = self.run_rules(use_fisher=True, use_by=True, filter_validation=True)
+        _, validated = self.run_rules(
+            use_fisher=True, use_by=True, filter_validation=True
+        )
         self.assertTrue(validated.validation_status.eq("meets_thresholds").all())
         self.assertTrue(set(validated.rule_id) <= set(all_rules.rule_id))
         self.assertEqual(set(validated.family_size), set(all_rules.family_size))
@@ -293,13 +302,13 @@ class AnalysisRunTests(unittest.TestCase):
         _, all_history = self.run_rules()
         _, training_history = self.run_rules(snapshot_history="training")
         all_a = all_history.loc[all_history.antecedent.eq('["A"]')].iloc[0]
-        training_a = training_history.loc[training_history.antecedent.eq('["A"]')].iloc[0]
+        training_a = training_history.loc[training_history.antecedent.eq('["A"]')].iloc[
+            0
+        ]
         self.assertEqual(json.loads(all_a.antecedent_labels), ["late A"])
         self.assertEqual(json.loads(training_a.antecedent_labels), ["early A"])
         _, no_labels = self.run_rules(label_policy="none")
-        no_label_rule = no_labels.loc[
-            no_labels.antecedent.eq('["A"]')
-        ].iloc[0]
+        no_label_rule = no_labels.loc[no_labels.antecedent.eq('["A"]')].iloc[0]
         self.assertEqual(json.loads(no_label_rule.antecedent_labels), [None])
 
     def test_category_imputation_respects_history_and_switch(self):

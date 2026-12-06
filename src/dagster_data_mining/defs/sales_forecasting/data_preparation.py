@@ -100,6 +100,63 @@ def prepare_order_lines(
         lines["old_price"] = old_price
         lines["discount_pct"] = 1 - new_price.div(old_price)
 
+    # ---- Business-context features derived from raw order columns ----
+    # Expiry urgency: days from order date to expiry (DLC = hard limit).
+    if "expiry_date" in orders.columns:
+        expiry = calendar_dates(orders["expiry_date"])
+        lines["days_to_expiry"] = (expiry - lines["date"]).dt.days
+        lines["is_urgent"] = (
+            lines["days_to_expiry"] <= settings.forecasting.urgent_expiry_days
+        ).astype("int8")
+    else:
+        lines["days_to_expiry"] = np.nan
+        lines["is_urgent"] = 0
+
+    # Date type: DLC (use-by, hard) vs DDM (best-before, 90-day grace).
+    if "date_type" in orders.columns:
+        dt = orders["date_type"].astype("string").str.upper()
+        lines["is_dlc"] = dt.eq("DLC").astype("int8")
+        # Days past the DDM best-before date (0 for DLC or pre-DDM).
+        if "expiry_date" in orders.columns:
+            expiry = calendar_dates(orders["expiry_date"])
+            lines["days_past_ddm"] = (
+                (lines["date"] - expiry).dt.days.where(dt.eq("DDM"), 0).clip(lower=0)
+            )
+        else:
+            lines["days_past_ddm"] = 0
+    else:
+        lines["is_dlc"] = 0
+        lines["days_past_ddm"] = 0
+
+    # Hot deal: discount above the configured threshold (workstream 3 asks
+    # whether hot deals lift sales — this flag lets the model learn it).
+    if "discount_pct" in lines.columns:
+        lines["is_hot_deal"] = (
+            lines["discount_pct"] >= settings.forecasting.hot_deal_threshold
+        ).astype("int8")
+    else:
+        lines["is_hot_deal"] = 0
+
+    # Regular client flag (loyalty proxy).
+    if "regular_client" in orders.columns:
+        lines["regular_client"] = orders["regular_client"].astype(bool).astype("int8")
+    else:
+        lines["regular_client"] = 0
+
+    # Evening timeslot (most orders are 16:00-20:00; lunch slots differ).
+    if "timeslot" in orders.columns:
+        slot_hour = pd.to_numeric(
+            orders["timeslot"].astype("string").str.slice(0, 2), errors="coerce"
+        )
+        lines["is_evening"] = (slot_hour >= 16).astype("int8")
+    else:
+        lines["is_evening"] = 1
+
+    # Pass through identifiers for basket-level aggregation.
+    for col in ("order_id", "user_id"):
+        if col in orders.columns:
+            lines[col] = orders[col]
+
     audit = {
         "input_rows": int(len(orders)),
         "valid_rows": int(valid.sum()),
@@ -213,6 +270,64 @@ def make_discount_summary(lines: pd.DataFrame) -> pd.DataFrame:
     return discounts
 
 
+def build_pickup_point_daily_features(lines: pd.DataFrame) -> pd.DataFrame:
+    """Compute business-context features at the pickup-point x date level.
+
+    These features capture demand-side signals that drive next-day sales at
+    each pickup point: basket size, customer loyalty, discount depth, expiry
+    urgency, and product variety. They are computed from order lines and are
+    later merged into the forecast panel.
+
+    Args:
+        lines (pd.DataFrame): Valid order lines with derived business columns.
+
+    Returns:
+        pd.DataFrame: One row per (date, pickup_point) with feature columns.
+    """
+    group_cols = ["date", "pickup_point"]
+    agg: dict[str, tuple[str, str]] = {
+        "total_units": ("quantity", "sum"),
+        "total_lines": ("quantity", "size"),
+    }
+    if "order_id" in lines.columns:
+        agg["n_orders"] = ("order_id", "nunique")
+    if "user_id" in lines.columns:
+        agg["n_unique_customers"] = ("user_id", "nunique")
+    if "discount_pct" in lines.columns:
+        agg["mean_discount_pct"] = ("discount_pct", "mean")
+        agg["max_discount_pct"] = ("discount_pct", "max")
+    if "is_hot_deal" in lines.columns:
+        agg["hot_deal_ratio"] = ("is_hot_deal", "mean")
+    if "days_to_expiry" in lines.columns:
+        agg["mean_days_to_expiry"] = ("days_to_expiry", "mean")
+    if "is_urgent" in lines.columns:
+        agg["urgent_sale_ratio"] = ("is_urgent", "mean")
+    if "is_dlc" in lines.columns:
+        agg["dlc_ratio"] = ("is_dlc", "mean")
+    if "days_past_ddm" in lines.columns:
+        agg["mean_days_past_ddm"] = ("days_past_ddm", "mean")
+        agg["max_days_past_ddm"] = ("days_past_ddm", "max")
+    if "regular_client" in lines.columns:
+        agg["regular_client_ratio"] = ("regular_client", "mean")
+    if "is_evening" in lines.columns:
+        agg["evening_order_ratio"] = ("is_evening", "mean")
+    agg["n_distinct_products"] = ("ean_code", "nunique")
+
+    pp_daily = lines.groupby(
+        group_cols, as_index=False, observed=True, dropna=False
+    ).agg(**agg)
+    # Basket size: units per order (guard against zero orders).
+    if "n_orders" in pp_daily.columns:
+        pp_daily["avg_basket_units"] = pp_daily["total_units"] / pp_daily[
+            "n_orders"
+        ].clip(lower=1)
+    else:
+        pp_daily["avg_basket_units"] = pp_daily["total_units"] / pp_daily[
+            "total_lines"
+        ].clip(lower=1)
+    return pp_daily
+
+
 def aggregate_daily_sales(
     lines: pd.DataFrame, reference: pd.DataFrame | None
 ) -> pd.DataFrame:
@@ -248,7 +363,68 @@ def aggregate_daily_sales(
         .reset_index(drop=True)
     )
     merged_taxonomies = _attach_taxonomy(daily_sales, reference)
+    # Enrich with bio flag from product reference.
+    if reference is not None and "bio" in reference.columns:
+        ref_key = resolve_column(
+            reference, None, PRODUCT_COLUMNS, "product reference key"
+        )
+        bio_map = reference[[ref_key, "bio"]].drop_duplicates(ref_key)
+        bio_map = bio_map.rename(columns={ref_key: "ean_code"})
+        bio_map["ean_code"] = bio_map["ean_code"].astype("string")
+        bio_map["is_bio"] = bio_map["bio"].astype(bool).astype("int8")
+        merged_taxonomies = merged_taxonomies.merge(
+            bio_map[["ean_code", "is_bio"]], on="ean_code", how="left"
+        )
+        merged_taxonomies["is_bio"] = (
+            merged_taxonomies["is_bio"].fillna(0).astype("int8")
+        )
+    else:
+        merged_taxonomies["is_bio"] = 0
     return merged_taxonomies
+
+
+def build_daily_supply_features(snapshots: pd.DataFrame) -> pd.DataFrame:
+    """Compute day-level supply/availability features from product snapshots.
+
+    These capture the overall supply environment each day (how much stock was
+    put on sale, how much sold out, average discount on shelf) which affects
+    demand patterns at every pickup point. Merged into the panel on ``date``.
+
+    Args:
+        snapshots (pd.DataFrame): Cleaned product snapshots.
+
+    Returns:
+        pd.DataFrame: One row per snapshot_date with supply feature columns.
+    """
+    df = snapshots.copy()
+    df["date"] = calendar_dates(df["snapshot_date"])
+    start = pd.to_numeric(df["quantity_put_on_sale_start_of_day"], errors="coerce")
+    sold = pd.to_numeric(df["quantity_sold"], errors="coerce")
+    end = pd.to_numeric(df["quantity_end_sales"], errors="coerce")
+    new_p = pd.to_numeric(df["new_price"], errors="coerce")
+    old_p = pd.to_numeric(df["old_price"], errors="coerce")
+
+    df["_start"] = start
+    df["_sold"] = sold
+    df["_end"] = end
+    df["_discount"] = 1 - new_p.div(old_p.replace(0, np.nan))
+    df["_stockout"] = ((sold > 0) & (end == 0)).astype("int8")
+    df["_no_stock"] = (start <= 0).astype("int8")
+
+    daily = df.groupby("date", as_index=False).agg(
+        day_total_stock=("_start", "sum"),
+        day_total_sold=("_sold", "sum"),
+        day_n_products=("ean_code", "nunique"),
+        day_stockout_rate=("_stockout", "mean"),
+        day_no_stock_rate=("_no_stock", "mean"),
+        day_mean_discount=("_discount", "mean"),
+    )
+    daily["day_sell_through"] = daily["day_total_sold"] / daily["day_total_stock"].clip(
+        lower=1
+    )
+    return daily.drop(
+        columns=[c for c in daily.columns if c.startswith("_")], errors="ignore"
+    )
 
 
 def build_daily_panel(

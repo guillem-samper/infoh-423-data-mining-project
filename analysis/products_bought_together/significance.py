@@ -89,11 +89,7 @@ def evaluate_significance(
     for rule in rules.itertuples(index=False):
         antecedent = tuple(rule.antecedent)
         consequent = tuple(rule.consequent)
-        if (
-            not antecedent
-            or not consequent
-            or set(antecedent) & set(consequent)
-        ):
+        if not antecedent or not consequent or set(antecedent) & set(consequent):
             raise ValueError("Rule sides must be nonempty and disjoint.")
 
         antecedent = tuple(sorted(antecedent))
@@ -110,16 +106,10 @@ def evaluate_significance(
         joint_count = int(row["joint_count"])
         if (
             transaction_count <= 0
-            or not 0
-            <= joint_count
-            <= min(antecedent_count, consequent_count)
+            or not 0 <= joint_count <= min(antecedent_count, consequent_count)
             or antecedent_count > transaction_count
             or consequent_count > transaction_count
-            or transaction_count
-            - antecedent_count
-            - consequent_count
-            + joint_count
-            < 0
+            or transaction_count - antecedent_count - consequent_count + joint_count < 0
         ):
             raise ValueError("Invalid contingency table counts.")
 
@@ -130,9 +120,7 @@ def evaluate_significance(
                 antecedent_count,
             )
 
-        hypothesis_id = make_rule_id(
-            rule.taxonomy_level, antecedent, consequent
-        )
+        hypothesis_id = make_rule_id(rule.taxonomy_level, antecedent, consequent)
         counts = (
             transaction_count,
             antecedent_count,
@@ -189,15 +177,12 @@ def evaluate_significance(
                 fisher_exact(contingency_table, alternative="greater").pvalue
             )
         # Retain untestable hypotheses in the declared family conservatively.
-        correction_values.append(
-            raw_p_value if raw_p_value is not None else 1.0
-        )
+        correction_values.append(raw_p_value if raw_p_value is not None else 1.0)
         hypothesis_records.append(
             {
                 "hypothesis_id": hypothesis_id,
                 "taxonomy_level": entry["level"],
-                "itemset_length": len(entry["antecedent"])
-                + len(entry["consequent"]),
+                "itemset_length": len(entry["antecedent"]) + len(entry["consequent"]),
                 "side_a": json.dumps(
                     entry["antecedent"],
                     ensure_ascii=False,
@@ -232,9 +217,7 @@ def evaluate_significance(
     for index, record in enumerate(hypothesis_records):
         adjusted_p_value = float(adjusted[index]) if use_by else None
         record["adjusted_p_value"] = adjusted_p_value
-        p_value_for_decision = (
-            adjusted_p_value if use_by else record["raw_p_value"]
-        )
+        p_value_for_decision = adjusted_p_value if use_by else record["raw_p_value"]
         record["significant"] = (
             p_value_for_decision is not None
             and record["testability"] == "testable"

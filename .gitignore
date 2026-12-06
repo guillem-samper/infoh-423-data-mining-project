@@ -3,6 +3,8 @@ data/
 .vscode/
 notebooks/
 .tmp*/
+.trash/
+.dagster_home*/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -6,6 +6,7 @@ dependencies = [
     "dagster==1.13.29",
     "dagster-duckdb>=0.29.29",
     "gensim>=4.4.0",
+    "ipykernel>=7.4.0",
     "matplotlib>=3.11.2",
     "mlxtend>=0.25.0",
     "pandas>=3.1.1",

@@ -184,8 +184,7 @@ def build_rules(
     if set(prepared.rule_id) != set(windows.rule_id):
         raise ValueError("Training rules and validation evidence do not match.")
     prepared["rule_rank"] = (
-        prepared.groupby(["taxonomy_level", "itemset_length"], sort=False)
-        .cumcount()
+        prepared.groupby(["taxonomy_level", "itemset_length"], sort=False).cumcount()
         + 1
     )
     for side in ("antecedent", "consequent"):
@@ -198,14 +197,10 @@ def build_rules(
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            for level, items in zip(
-                prepared.taxonomy_level, prepared[side]
-            )
+            for level, items in zip(prepared.taxonomy_level, prepared[side])
         ]
         prepared[side] = prepared[side].map(
-            lambda items: json.dumps(
-                items, ensure_ascii=False, separators=(",", ":")
-            )
+            lambda items: json.dumps(items, ensure_ascii=False, separators=(",", ":"))
         )
     training_columns = [
         "transaction_count",
@@ -316,15 +311,12 @@ def write_rules(rules: pd.DataFrame, path: Path) -> None:
     missing = set(RULE_SCHEMA.names) - set(rules.columns)
     if missing:
         raise ValueError(f"Rules lack required columns: {sorted(missing)}")
-    table = (
-        pa.Table.from_pandas(
-            rules[RULE_SCHEMA.names],
-            schema=RULE_SCHEMA,
-            preserve_index=False,
-            safe=True,
-        )
-        .replace_schema_metadata(None)
-    )
+    table = pa.Table.from_pandas(
+        rules[RULE_SCHEMA.names],
+        schema=RULE_SCHEMA,
+        preserve_index=False,
+        safe=True,
+    ).replace_schema_metadata(None)
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(table, path)
     persisted = pq.read_table(path)
