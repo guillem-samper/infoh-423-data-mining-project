@@ -7,6 +7,7 @@ generate_lists, generate_temporary_recommendations, build_definitions.
 
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pandas as pd
@@ -69,7 +70,7 @@ def create_run_path(root: Path) -> Path:
 
 
 @asset(group_name="product_associations")
-def mine_associations(context: AssetExecutionContext, config: MiningConfig, clean_customers: pd.DataFrame, raw_product_reference: pd.DataFrame, raw_product_snapshots: pd.DataFrame) -> Output[dict]:
+def mine_associations(context: AssetExecutionContext, config: MiningConfig, clean_customers: dict[str, Any], raw_product_reference: pd.DataFrame, raw_product_snapshots: pd.DataFrame) -> Output[dict]:
     """Mine frozen rules from shared inputs when manually materialized.
 
     Args:
@@ -86,7 +87,7 @@ def mine_associations(context: AssetExecutionContext, config: MiningConfig, clea
         Run location and metadata for Dagster lineage.
     """
     output = create_run_path(ROOT)
-    manifest = run_mining(clean_customers, raw_product_reference, raw_product_snapshots, load_configuration(Path(config.config_path)), output)
+    manifest = run_mining(clean_customers["data"], raw_product_reference, raw_product_snapshots, load_configuration(Path(config.config_path)), output)
     context.log.info("Published mining run %s", output)
     return Output({"path": str(output), "manifest": manifest}, metadata={"artifact_path": str(output), "counts": str(manifest["output_rows"])})
 

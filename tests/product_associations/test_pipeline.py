@@ -95,9 +95,9 @@ def test_mining_and_evaluation_are_separate(tmp_path, monkeypatch):
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
     @asset(name="clean_customers")
-    def provide_customers() -> pd.DataFrame:
-        """Return the synthetic cleaned orders for asset materialization."""
-        return orders
+    def provide_customers() -> dict:
+        """Return the synthetic cleaned orders in the production dict shape."""
+        return {"data": orders, "issues": {}}
 
     @asset(name="raw_product_reference")
     def provide_reference() -> pd.DataFrame:

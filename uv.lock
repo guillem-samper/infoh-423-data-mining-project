@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -641,6 +641,7 @@ dependencies = [
     { name = "statsmodels" },
     { name = "streamlit" },
     { name = "tabulate" },
+    { name = "xgboost" },
 ]
 
 [package.optional-dependencies]
@@ -681,6 +682,7 @@ requires-dist = [
     { name = "statsmodels", specifier = ">=0.15.0" },
     { name = "streamlit", specifier = ">=1.50.0" },
     { name = "tabulate", specifier = ">=0.10.0" },
+    { name = "xgboost", specifier = ">=3.4.1" },
     { name = "xgboost", marker = "extra == 'forecasting'", specifier = ">=3.4.1" },
 ]
 provides-extras = ["forecasting"]
