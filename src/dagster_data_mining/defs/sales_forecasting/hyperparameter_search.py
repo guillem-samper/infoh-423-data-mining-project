@@ -5,13 +5,15 @@ be materialized independently and left running overnight. Everything is
 controlled from ``[hyperparameter_search]`` in config.toml.
 
 Design:
-- For each (grain, mode, quantile) combination, the panel is built once and
-  split into ``cv_splits`` expanding-window temporal folds.
+- For each grain (model name), the panel is built once and split into
+  ``cv_splits`` expanding-window temporal folds.
 - Each parameter combination (grid or random sample) is trained on every
   fold with early stopping, scored on the fold's holdout, and the mean score
-  across folds is the trial's score.
+  across folds is the trial's score. Only the point-estimate model is
+  searched (quantile regressors are not supported anymore).
 - Results are returned as a DataFrame (one row per trial) plus a dict of
-  best params per (grain, mode, quantile), both saved to the output dir.
+  best params per grain (keyed ``"point:None"``, prefixed with the grain in
+  the on-disk best_so_far.json), both saved to the output dir.
 """
 
 import itertools
@@ -38,7 +40,6 @@ from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
 )
 from dagster_data_mining.defs.sales_forecasting.model import (
     calculate_metrics,
-    pinball_loss,
     select_model_features,
 )
 from dagster_data_mining.load_config import settings
@@ -134,8 +135,9 @@ def _temporal_folds(
     return folds
 
 
-def _build_model(params: dict[str, Any], quantile: float | None) -> XGBRegressor:
-    """Build an XGBRegressor from base config overridden by search params.
+def _build_model(params: dict[str, Any]) -> XGBRegressor:
+    """Build a point-estimate XGBRegressor from base config overridden by
+    search params.
 
     In quick_mode the trial budget is shrunk to ``quick_n_estimators`` so the
     whole search can be sanity-checked in minutes before the long run.
@@ -147,10 +149,6 @@ def _build_model(params: dict[str, Any], quantile: float | None) -> XGBRegressor
         else HPS.max_n_estimators
     )
     base.update(params)
-    if quantile is not None:
-        base["objective"] = "reg:quantileerror"
-        base["quantile_alpha"] = quantile
-        base["eval_metric"] = "mae"
     if settings.forecasting.quick_mode:
         base.pop("early_stopping_rounds", None)
     elif HPS.early_stopping_rounds is not None:
@@ -164,14 +162,9 @@ def _score_fold(
     train_y: np.ndarray,
     test_x: pd.DataFrame,
     test_y: np.ndarray,
-    quantile: float | None,
 ) -> float:
-    """Train on one fold and return the configured score on its holdout.
-
-    Pinball loss only exists for quantile models; for point-estimate models
-    it falls back to WAPE so a ``scoring = "pinball"`` config does not crash
-    the point-mode trials.
-    """
+    """Train on one fold and return the configured score (wape/mae) on its
+    holdout."""
     model.fit(
         train_x,
         train_y,
@@ -179,14 +172,8 @@ def _score_fold(
         verbose=False,
     )
     preds = np.maximum(0, model.predict(test_x))
-    actual = pd.Series(test_y)
-    pred = pd.Series(preds)
-    if HPS.scoring == "pinball" and quantile is not None:
-        return pinball_loss(actual, pred, quantile)
-    metrics = calculate_metrics(actual, pred)
+    metrics = calculate_metrics(pd.Series(test_y), pd.Series(preds))
     key = HPS.scoring if HPS.scoring in metrics else "wape"
-    if HPS.scoring == "pinball" and quantile is None and key != HPS.scoring:
-        logger.debug("pinball scoring not applicable to point model; using WAPE")
     return metrics[key]
 
 
@@ -213,13 +200,16 @@ def _append_trial_jsonl(row: dict[str, Any], path: Path) -> None:
 def _trial_key(
     grain: str,
     mode: str,
-    quantile: float | None,
     combo: dict[str, Any],
     quick_mode: bool,
 ) -> tuple:
-    """Identity of a trial: grain + target + exact params + training budget."""
+    """Identity of a trial: grain + mode + exact params + training budget.
+
+    (The key keeps ``mode`` so point trials can never be confused with the
+    quantile-mode trials still present in older on-disk run folders.)
+    """
     params_json = json.dumps(combo, sort_keys=True, default=str)
-    return (grain, mode, quantile, params_json, quick_mode)
+    return (grain, mode, params_json, quick_mode)
 
 
 RUN_FOLDER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}$")
@@ -275,8 +265,8 @@ def load_resume_rows(resume_dir: Path) -> dict[tuple, dict[str, Any]]:
     """Load completed trials from a previous run's ``trials.jsonl``.
 
     Returns a dict keyed by :func:`_trial_key` so a new run can reuse any
-    trial that was already fully evaluated (same grain, mode, quantile,
-    params and quick_mode) instead of refitting it.
+    trial that was already fully evaluated (same grain, mode, params and
+    quick_mode) instead of refitting it.
     """
     path = resume_dir / "trials.jsonl"
     rows: dict[tuple, dict[str, Any]] = {}
@@ -295,7 +285,6 @@ def load_resume_rows(resume_dir: Path) -> dict[tuple, dict[str, Any]]:
         key = _trial_key(
             row.get("grain", ""),
             row.get("mode", ""),
-            row.get("quantile"),
             combo,
             bool(row.get("quick_mode", False)),
         )
@@ -326,10 +315,10 @@ def search_grain(
     on_trial: Callable[[dict[str, Any]], None] | None = None,
     resume_rows: dict[tuple, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Run the hyperparameter search for one grain across all configured modes.
+    """Run the hyperparameter search for one grain (point-estimate model).
 
     Returns (trial_rows, best_params) where best_params is keyed by
-    (mode, quantile) and maps to the best parameter dict found.
+    ``"point:None"`` and maps to the best parameter dict found.
 
     Logging: pass the Dagster ``context.log`` as ``log`` so progress lines
     appear live in the UI/CLI event log. Every ``log_every_n_trials``-th trial
@@ -394,13 +383,8 @@ def search_grain(
     best_params: dict[str, dict[str, Any]] = {}
     best_scores: dict[str, float] = {}
 
-    # Build the list of (mode, quantile) targets to search.
-    targets: list[tuple[str, float | None]] = []
-    if "point" in HPS.modes:
-        targets.append(("point", None))
-    if "quantile" in HPS.modes:
-        for q in HPS.quantile_levels:
-            targets.append(("quantile", q))
+    # Only the point-estimate model is searched (no quantile regressors).
+    targets: list[tuple[str, float | None]] = [("point", None)]
 
     total_trials = len(combos) * len(targets)
     log_fn.info(
@@ -455,19 +439,16 @@ def search_grain(
             mode if quantile is None else f"quantile_p{int(round(quantile * 100))}"
         )
         log_fn.info(
-            "[%s] target %s START (mode=%s, quantile=%s, %d combos x %d folds)",
+            "[%s] target %s START (mode=%s, %d combos x %d folds)",
             grain,
             target_label,
             mode,
-            quantile,
             len(combos),
             len(folds),
         )
         for combo in combos:
             trial_idx += 1
-            rkey = _trial_key(
-                grain, mode, quantile, combo, settings.forecasting.quick_mode
-            )
+            rkey = _trial_key(grain, mode, combo, settings.forecasting.quick_mode)
             resumed_from = resume_rows.get(rkey) if resume_rows else None
             t_trial = time.perf_counter()
             if resumed_from is not None:
@@ -490,10 +471,8 @@ def search_grain(
                 for fold_idx, (train_x, train_y, test_x, test_y) in enumerate(
                     fold_data, start=1
                 ):
-                    model = _build_model(combo, quantile)
-                    score = _score_fold(
-                        model, train_x, train_y, test_x, test_y, quantile
-                    )
+                    model = _build_model(combo)
+                    score = _score_fold(model, train_x, train_y, test_x, test_y)
                     if math.isnan(score):
                         score = float("inf")
                     fold_scores.append(score)

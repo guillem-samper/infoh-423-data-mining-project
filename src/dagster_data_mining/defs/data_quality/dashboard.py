@@ -154,7 +154,9 @@ def data_quality_dashboard(
             ),
             (
                 f"{n_checks - n_failed}/{n_checks}",
-                f"validation checks passed ({n_failed} failed)" if n_failed else "validation checks passed",
+                f"validation checks passed ({n_failed} failed)"
+                if n_failed
+                else "validation checks passed",
                 "ok" if n_failed == 0 else "watch",
             ),
             (

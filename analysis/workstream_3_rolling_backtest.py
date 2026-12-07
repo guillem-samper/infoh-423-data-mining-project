@@ -80,9 +80,7 @@ def _evaluate_fold(
             holdout_days,
             max(7, math.ceil(train["date"].nunique() * 0.2)),
         )
-        validation_start = train["date"].max() - pd.Timedelta(
-            days=validation_days - 1
-        )
+        validation_start = train["date"].max() - pd.Timedelta(days=validation_days - 1)
         fit = train.loc[train["date"] < validation_start]
         validation = train.loc[train["date"] >= validation_start]
         if fit.empty or validation.empty:

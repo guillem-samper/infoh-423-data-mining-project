@@ -7,6 +7,12 @@ sales_forecasting_debug_output_dir = "data/results/debug/workstream_3_debug"
 
 data_quality_output_dir = "data/results/workstream_1"
 
+# Trained model versions: models/<model_name>/<YYYY-MM-DD_HH-MM-SS>_<run_id8>__<model_name>.{joblib,json}
+# (timestamp-first names sort chronologically; latest.json points at the newest).
+model_storage_dir = "data/models"
+# Inference outputs: inference/<model_name>/<predicted_period>/<run_folder>/.
+inference_output_dir = "data/results/workstream_3/inference"
+
 customer_path = "data/raw/customer_orders_2024-01_2026-08.parquet"
 pickup_path = "data/raw/pickup_point_orders_2024-01_2026-08.parquet"
 product_reference_path = "data/raw/product_reference.parquet"
@@ -18,8 +24,14 @@ product_top_path = "data/raw/product_top_bruxelles_2024-01_2026-08.parquet"
 [forecasting]
 
 # Subdirectory of a run's output directory where the per-grain
-# test-prediction Plotly charts are written;
+# test-prediction and feature-importance Plotly charts are written.
+# Naming convention: test_predictions_<grain>__<model>.html and
+# feature_importance_<grain>__<model>.html
 figures_dir = "figures"
+# Feature-importance (SHAP) charts of the final models: top-N features shown
+# and the row cap for the exact TreeSHAP contribution computation.
+figures_top_features = 20
+figures_sample_rows = 2000
 
 max_rows_panel = 5_000_000
 concept_lookback_days = 120
@@ -32,12 +44,6 @@ ddm_grace_days = 90
 
 #Verbosity for the progress of the xboost training
 log_every_n_rounds = 50
-
-# Forecast mode: "point" "quantile" or "both"
-forecast_mode = "point"
-
-# Quantile levels to predict when forecast_mode is "quantile" or "both".
-quantiles = [0.15, 0.5, 0.85]
 
 # FEATURE ENGINEERING
 # Products with <= this many days to expiry are flagged as "urgent".
@@ -53,16 +59,12 @@ quick_n_estimators = 10
 # (output_dir/runs/<run_id>/) so runs never overwrite each other.
 per_run_output_dirs = true
 
-# Granularities to forecast, matched against the labels _resolve_scopes produces.
-# Labels carry the actual column names (validated against the parquet schemas:
-# Remove an entry to skip that grain per run and tune its parameters below.
-forecast_grains = [
-    "pickup_point",
-    "pickup_point_main_category",
-    "pickup_point_product_concept",
-    "main_category",
-    "product_concept",
-]
+# Grains for which ONE time-series figure per individual series is also
+# written (e.g. every pickup point), in addition to the pooled panels.
+per_series_figure_grains = ["pickup_point"]
+
+# Which models to train is configured under [model].models_to_train (a subset
+# of [model].available_models — validated fail-fast at load time).
 
 date_columns = ["order_datetime", "order_date"]
 pickup_columns = [
@@ -92,26 +94,60 @@ snapshot_columns = [
 ]
 
 [feature_engineering]
-feature_lags = [1, 7, 14, 28]
-rolling_windows = [7, 28]
+# Lags of units_sold per series (shifted, so no leakage). 7/14/21/28 capture
+# weekly / biweekly / monthly seasonality; 2/3/5/6/8/13 fill the short range.
+feature_lags = [1, 2, 3, 5, 6, 7, 8, 13, 14, 21, 28]
+rolling_windows = [3, 7, 14, 28]
 numeric_features = [
     # Lag / rolling history
     "lag_1",
+    "lag_2",
+    "lag_3",
+    "lag_5",
+    "lag_6",
     "lag_7",
+    "lag_8",
+    "lag_13",
     "lag_14",
+    "lag_21",
     "lag_28",
+    "rolling_mean_3",
     "rolling_mean_7",
+    "rolling_mean_14",
     "rolling_mean_28",
+    "rolling_std_3",
     "rolling_std_7",
+    "rolling_std_14",
     "rolling_std_28",
+    "rolling_min_3",
+    "rolling_min_7",
+    "rolling_min_14",
+    "rolling_min_28",
+    "rolling_max_3",
+    "rolling_max_7",
+    "rolling_max_14",
+    "rolling_max_28",
     "trend_7",
+    "trend_14",
+    "ewma_7",
+    "ewma_28",
     "history_days",
+    # Demand shape (all strictly lagged — computed from past days only)
+    "lag_delta_1",
+    "lag_delta_7",
+    "lag_pct_change_7",
+    "days_since_sale",
+    "zero_streak",
     # Calendar
     "day_of_week",
     "is_weekend",
     "month",
+    "quarter",
+    "is_month_start",
     "day_of_year_sin",
     "day_of_year_cos",
+    "week_of_year_sin",
+    "week_of_year_cos",
     "is_holiday",
     "days_to_holiday",
     "is_payday",
@@ -138,6 +174,50 @@ numeric_features = [
     "day_no_stock_rate",
     "day_mean_discount",
     "day_sell_through",
+    # Lagged business context — pp/supply features of PAST days are known when
+    # forecasting a future date, so their lags are valid next-day predictors.
+    "n_orders_lag1",
+    "n_orders_lag7",
+    "n_unique_customers_lag1",
+    "n_unique_customers_lag7",
+    "avg_basket_units_lag1",
+    "avg_basket_units_lag7",
+    "mean_discount_pct_lag1",
+    "mean_discount_pct_lag7",
+    "max_discount_pct_lag1",
+    "max_discount_pct_lag7",
+    "hot_deal_ratio_lag1",
+    "hot_deal_ratio_lag7",
+    "mean_days_to_expiry_lag1",
+    "mean_days_to_expiry_lag7",
+    "urgent_sale_ratio_lag1",
+    "urgent_sale_ratio_lag7",
+    "dlc_ratio_lag1",
+    "dlc_ratio_lag7",
+    "mean_days_past_ddm_lag1",
+    "mean_days_past_ddm_lag7",
+    "max_days_past_ddm_lag1",
+    "max_days_past_ddm_lag7",
+    "regular_client_ratio_lag1",
+    "regular_client_ratio_lag7",
+    "evening_order_ratio_lag1",
+    "evening_order_ratio_lag7",
+    "n_distinct_products_lag1",
+    "n_distinct_products_lag7",
+    "day_total_stock_lag1",
+    "day_total_stock_lag7",
+    "day_total_sold_lag1",
+    "day_total_sold_lag7",
+    "day_n_products_lag1",
+    "day_n_products_lag7",
+    "day_stockout_rate_lag1",
+    "day_stockout_rate_lag7",
+    "day_no_stock_rate_lag1",
+    "day_no_stock_rate_lag7",
+    "day_mean_discount_lag1",
+    "day_mean_discount_lag7",
+    "day_sell_through_lag1",
+    "day_sell_through_lag7",
 ]
 
 [model]
@@ -145,6 +225,32 @@ numeric_features = [
 # Boosting-round patience for early stopping on the holdout. Comment out to
 # train every configured round.
 early_stopping_rounds = 50
+
+# Models are handled by name; each name is a forecast grain (the label carries
+# the actual data columns it groups on — pickup_point alone, pickup_point x
+# main_category / x product_concept, or the taxonomy-only "main_category" /
+# "product_concept" = units per category/concept per day across ALL pickup
+# points). available_models lists every model the pipeline can build;
+# models_to_train selects the subset trained in a run — the pipeline works with
+# all models or any subset. models_to_train MUST be a subset of
+# available_models; this is validated fail-fast when the configuration loads.
+# Per-model parameter tables live under [model.per_grain.<name>] below.
+available_models = [
+    "pickup_point",
+    "pickup_point_main_category",
+    "pickup_point_product_concept",
+    "main_category",
+    "main_category_per_series",
+    "product_concept",
+]
+models_to_train = [
+    "pickup_point",
+    "pickup_point_main_category",
+    "pickup_point_product_concept",
+    "main_category",
+    "main_category_per_series",
+    "product_concept",
+]
 
 [model.xgboost_parameters]
 objective = "count:poisson"
@@ -160,6 +266,155 @@ enable_categorical = true
 random_state = 42
 n_jobs = -1
 
+# ---------------------------------------------------------------------------
+# Per-model XGBoost parameter tables — one section per available model.
+#
+# A model WITH a table below runs with it; the table is COMPLETE and REPLACES
+# [model.xgboost_parameters] for that model (it does not merge with the
+# default). A model without a table uses the default. Section names must be
+# entries of available_models above (validated fail-fast at load time).
+#
+# The tables below carry the point-model HPO winners (WAPE on the temporal
+# holdout, full training budget); source: data/results/workstream_3/runs/
+# <grain>/<run>/best_hyperparameters.json — re-run the HPO asset to refresh.
+# ---------------------------------------------------------------------------
+
+# pickup_point — regularized to fix overfitting (train MAE -> 0.05 while
+# holdout plateaued at ~2.87 with the old HPO winner). Measured on the temporal
+# holdout: WAPE 0.0354 -> 0.0202, MAE 2.87 -> 1.64 with these params.
+[model.per_grain.pickup_point.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 3
+learning_rate = 0.05
+subsample = 0.8
+colsample_bytree = 0.8
+reg_lambda = 5.0
+min_child_weight = 5
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+# pickup_point_main_category — HPO winner, WAPE 0.338
+[model.per_grain.pickup_point_main_category.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 6
+learning_rate = 0.01
+subsample = 1.0
+colsample_bytree = 1.0
+reg_lambda = 0.5
+min_child_weight = 1
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+# pickup_point_product_concept — HPO winner, WAPE 1.762 (fine grain, expected high)
+[model.per_grain.pickup_point_product_concept.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 3
+learning_rate = 0.01
+subsample = 1.0
+colsample_bytree = 0.8
+reg_lambda = 0.5
+min_child_weight = 5
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+# main_category_per_series — ONE XGBoost per main category (same series as
+# main_category, but each category gets its own model instead of one pooled
+# model). Starts from the main_category HPO winner; re-run the HPO asset for
+# this grain and refresh this table to tune it.
+[model.per_grain.main_category_per_series.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 6
+learning_rate = 0.1
+subsample = 1.0
+colsample_bytree = 0.8
+reg_lambda = 2.0
+min_child_weight = 1
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+# main_category (taxonomy-only: units per category per day, all pickup points)
+# HPO winner, WAPE 0.183 (run 2026-12-02_12-10-42_338c9407, 10/10 trials)
+[model.per_grain.main_category.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 6
+learning_rate = 0.1
+subsample = 1.0
+colsample_bytree = 0.8
+reg_lambda = 2.0
+min_child_weight = 1
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+# product_concept (taxonomy-only) — PROVISIONAL best, WAPE 0.984 after 7/10
+# trials of run 2026-12-02_12-10-42_338c9407 (search still has 3 combos left;
+# re-run the HPO asset for this grain and refresh this table).
+[model.per_grain.product_concept.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "mae"
+n_estimators = 10000
+max_depth = 3
+learning_rate = 0.01
+subsample = 1.0
+colsample_bytree = 1.0
+reg_lambda = 0.5
+min_child_weight = 1
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+
+# Demand-class classification (notebook: notebooks/demand_classification_main_category.ipynb,
+# applied to the main_category grain). Each main category's daily units_sold
+# is labelled into n_classes demand bands; bin edges are per-category quantiles
+# computed on the TRAINING split only (no holdout leakage).
+[classification]
+# Master switch for the demand-classification training + inference assets.
+enabled = true
+# Forecast grain the classifier runs on (dimensions = [grain]).
+grain = "main_category"
+# Class names must list exactly n_classes entries (lowest demand first).
+n_classes = 4
+binning = "quantile"
+# Display names for classes 0..n_classes-1 (lowest demand first).
+class_names = ["Low", "Medium", "High", "Very high"]
+
+# Full XGBClassifier parameter table for the demand-class model
+# (num_class is set from n_classes when the model is built).
+[classification.xgboost_parameters]
+objective = "multi:softprob"
+eval_metric = "mlogloss"
+n_estimators = 5000
+max_depth = 6
+learning_rate = 0.05
+subsample = 0.8
+colsample_bytree = 0.8
+reg_lambda = 1.0
+min_child_weight = 1
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
 
 # Data-quality cleaning rules. All thresholds are configurable so the
 # cleaning can be tuned without touching code. The data_quality_report asset
@@ -210,15 +465,9 @@ availability_discount_top_categories = 10
 
 # Audit thresholds for validating forecast results. A check that fails logs
 # a WARNING and is recorded in run_summary.json under "audit".
-#   max_wape:        WAPE above this is flagged (1.0 = 100% error)
-#   min_coverage:    fraction of actuals that must fall within
-#                    [min(quantiles), max(quantiles)] (0.5 = 50%)
-#   max_flat_ratio:  fraction of rows with zero quantile spread allowed
-#                    before the grain is flagged as degenerate (0 disables)
+#   max_wape:  WAPE above this is flagged (1.0 = 100% error)
 [audit]
 max_wape = 2.0
-min_coverage = 0.5
-max_flat_ratio = 0.0
 
 # Hyperparameter search — runs as its own Dagster asset (forecast_hyperparameter_search).
 # Set enabled = true and materialize that asset; designed to run overnight.
@@ -232,8 +481,8 @@ search_type = "random"
 n_trials = 5
 random_seed = 42
 
-# Metric to minimize: "wape" | "mae" | "pinball" (pinball only for quantile models).
-scoring = "pinball"
+# Metric to minimize: "wape" | "mae".
+scoring = "wape"
 
 # Number of expanding-window temporal folds per (grain, model) — more folds
 # = more robust but slower. Each fold trains with early stopping on its own holdout.
@@ -242,13 +491,10 @@ cv_splits = 2
 # Holdout days per fold (same rule as the main pipeline: min(holdout, max(7, 20%))).
 holdout_days = 56
 
-# Which grains and model types to search. "point" searches the point-estimate
-# model; "quantile" searches each quantile in `quantile_levels` separately.
-# Currently: quantile models only, on the pickup_point x main_category grain.
-# Workload = n_trials combos x len(modes x quantile_levels) targets x grains x cv_splits folds.
+# Which models (names from [model].available_models) to search. Only the
+# point-estimate model exists; the search always targets it.
+# Workload = n_trials combos x grains x cv_splits folds.
 grains = ["pickup_point_main_category"]
-modes = ["quantile"]
-quantile_levels = [0.15, 0.5, 0.85]
 
 # Training budget per trial.
 early_stopping_rounds = 50
@@ -275,7 +521,7 @@ log_fold_details = false
 # interrupted run's folder, e.g.
 #   resume_from_dir = "data/results/workstream_3/runs/2026-11-29_21-23-04_d66e4778"
 # The next run then reuses every trial already completed there (same grain,
-# mode, quantile, params and quick_mode) instead of refitting it, and appends
+# mode, params and quick_mode) instead of refitting it, and appends
 # the new trials to its own new run folder. Empty string = start fresh.
 # (Cleared 2026-11-30: the interrupted 7012411a run targeted other grains, so
 # none of its trials would match the main_category search anyway.)
@@ -291,3 +537,21 @@ subsample = [0.6, 0.8, 1.0]
 colsample_bytree = [0.6, 0.8, 1.0]
 reg_lambda = [0.5, 1.0, 2.0]
 min_child_weight = [1, 5]
+
+# Inference — serves the model versions saved by the training assets.
+# The forecast_inference asset consumes the SAME upstream assets as training
+# (raw -> clean -> forecast_daily_sales -> features), so to run inference on
+# new raw data you only replace the raw files at the [paths] above (or point
+# the paths at them) and materialize: the preparation is reused by construction.
+[inference]
+# Set false to skip the forecast_inference asset.
+enabled = true
+# Which saved version to serve per model name: "latest" or a version prefix
+# like "2026-12-02_14-42-26_99f6f4df" (see models/<model_name>/).
+model_version = "latest"
+# Days ahead of the last observed date to predict (recursive: each predicted
+# day feeds the lag/rolling features of the next).
+horizon_days = 7
+# Models to serve. Comment out to serve exactly [model].models_to_train.
+# Every entry must be listed in [model].available_models (validated at load).
+# models = ["pickup_point", "main_category"]

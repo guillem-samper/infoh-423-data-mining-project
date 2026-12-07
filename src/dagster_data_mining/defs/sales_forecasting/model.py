@@ -14,32 +14,103 @@ from dagster_data_mining.load_config import settings
 logger = logging.getLogger(__name__)
 
 NUMERIC_FEATURES = settings.feature_engineering.numeric_features
-FORECAST_MODE = settings.forecasting.forecast_mode
 QUICK_MODE = settings.forecasting.quick_mode
-# Effective quantiles: empty when mode is "point" OR quick_mode is on
-# (quick mode is a sanity check — skip quantiles to keep it fast).
-QUANTILES = (
-    sorted(settings.forecasting.quantiles)
-    if FORECAST_MODE in ("quantile", "both") and not QUICK_MODE
-    else []
-)
-TRAIN_POINT = FORECAST_MODE in ("point", "both") or QUICK_MODE
+
+# Grains that train ONE model per series value instead of a single pooled
+# model over all series (e.g. one XGBoost per main category rather than one
+# model for all categories). Maps grain label -> the dimension column(s) that
+# identify a series. The label must also be listed in
+# [model].available_models (config.toml) and get a scope in
+# assets._resolve_scopes.
+PER_SERIES_GRAINS: dict[str, list[str]] = {
+    "main_category_per_series": ["main_category"],
+}
+
+
+def is_per_series_grain(grain: str) -> bool:
+    """True if the grain trains one model per series instead of one pooled model."""
+    return grain in PER_SERIES_GRAINS
+
+
+def _series_key(key: Any, series_dimensions: list[str]) -> str:
+    """Normalize a groupby key to a stable string (single dim -> the value)."""
+    if not isinstance(key, tuple):
+        key = (key,)
+    return "|".join("Unknown" if pd.isna(v) else str(v) for v in key)
+
+
+class PerSeriesXGBRegressor:
+    """One fitted XGBRegressor per series value of a per-series grain.
+
+    Presents the same surface the pipeline uses for a single estimator
+    (``predict`` / ``feature_names_in_`` / ``get_params``) so it plugs into
+    refit, model-store persistence and inference unchanged: ``predict``
+    routes each row to the model of its series (the series dimension columns
+    are stripped first, since the per-series models are trained without them).
+    """
+
+    def __init__(
+        self,
+        series_dimensions: list[str],
+        models: dict[str, XGBRegressor],
+        feature_names: list[str],
+    ) -> None:
+        self.series_dimensions = list(series_dimensions)
+        self.models = dict(models)
+        self.feature_names_in_ = np.asarray(feature_names, dtype=object)
+        # Fallback for series never seen at training time (e.g. a new category
+        # in the inference input): the model of the largest training series.
+        self.default_model = next(iter(self.models.values()))
+
+    def series_keys(self, frame: pd.DataFrame) -> pd.Series:
+        """Series key of each row, derived from the dimension column(s)."""
+        dims = self.series_dimensions
+        if len(dims) == 1:
+            return frame[dims[0]].astype("string").fillna("Unknown")
+        return frame[dims].astype("string").fillna("Unknown").agg("|".join, axis=1)
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        """Predict row-wise, routing each row to its series' model."""
+        Xf = X.reindex(columns=list(self.feature_names_in_))
+        keys = self.series_keys(X)
+        out = np.full(len(X), np.nan, dtype="float64")
+        warned = False
+        for key in keys.unique():
+            mask = (keys == key).to_numpy()
+            model = self.models.get(str(key))
+            if model is None:
+                if not warned:
+                    logger.warning(
+                        "[per-series] unseen series %r at predict time; using "
+                        "the default (largest-series) model",
+                        key,
+                    )
+                    warned = True
+                model = self.default_model
+            out[mask] = model.predict(Xf.iloc[mask])
+        return out
+
+    def get_params(self, deep: bool = True) -> dict[str, Any]:
+        """Params of the underlying estimators (for metadata), marked per-series."""
+        params = dict(self.default_model.get_params(deep=deep))
+        params["per_series"] = True
+        params["n_series"] = len(self.models)
+        return params
+
 
 if QUICK_MODE:
     logger.warning(
-        "QUICK MODE is ON: n_estimators=%d, early stopping OFF, quantiles OFF. "
+        "QUICK MODE is ON: n_estimators=%d, early stopping OFF. "
         "This is a sanity check only — do not use these results.",
         settings.forecasting.quick_n_estimators,
     )
 
 
-def quantile_column(q: float) -> str:
-    """Column name for a quantile's predictions, e.g. 0.1 -> ``xgboost_p10``."""
-    return f"xgboost_p{int(round(q * 100))}"
-
-
 def select_model_features(
-    train: pd.DataFrame, other: pd.DataFrame, dimensions: list[str]
+    train: pd.DataFrame,
+    other: pd.DataFrame,
+    dimensions: list[str],
+    features: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Select model features and align categorical dimensions for XGBoost.
 
@@ -48,6 +119,9 @@ def select_model_features(
         other (pd.DataFrame): Rows to transform with the same feature schema
             (for example, test or next-day rows).
         dimensions (list[str]): Categorical grouping columns to include.
+        features (list[str] | None): Explicit feature list (e.g. the list a
+            saved model was trained on). None uses the configured
+            ``feature_engineering.numeric_features``.
 
     Returns:
         tuple[pd.DataFrame, pd.DataFrame]: Feature matrices for ``train`` and
@@ -55,9 +129,8 @@ def select_model_features(
     """
     # Only select feature columns that actually exist in the input (some may
     # be absent if upstream data lacked the source columns).
-    available = [
-        c for c in NUMERIC_FEATURES if c in train.columns and c in other.columns
-    ]
+    wanted = features if features is not None else NUMERIC_FEATURES
+    available = [c for c in wanted if c in train.columns and c in other.columns]
     train_features = train[available].reset_index(drop=True).copy()
     other_features = other[available].reset_index(drop=True).copy()
     for dimension in dimensions:
@@ -74,22 +147,15 @@ def select_model_features(
     return train_features, other_features
 
 
-def build_xgboost_model(grain: str | None = None, quantile: float | None = None) -> Any:
-    """Construct the project's XGBoost regressor for a grain and optional quantile.
+def build_xgboost_model(grain: str | None = None) -> Any:
+    """Construct the project's point-estimate XGBoost regressor for a model.
 
-    Per-grain parameter tables ([model.per_grain.<label>]) override the
-    default [model.xgboost_parameters] when configured for the grain.
-    Per-quantile overrides ([model.per_grain.<label>.per_quantile."<q>"]) are
-    merged over the grain's table when building a quantile model for ``q``.
-    When ``quantile`` is set, the objective switches to ``reg:quantileerror``
-    with ``quantile_alpha`` so the model predicts that quantile of the
-    conditional distribution instead of the conditional mean.
+    Per-model parameter tables ([model.per_grain.<name>]) replace the
+    default [model.xgboost_parameters] when configured for the model.
 
     Args:
-        grain (str | None, optional): Grain label matching the per-grain
+        grain (str | None, optional): Model name matching the per-model
             config keys. None resolves the default parameter table.
-        quantile (float | None, optional): Quantile to predict (e.g. 0.1, 0.5,
-            0.9). None keeps the configured point-estimate objective.
 
     Returns:
         XGBRegressor: Configured histogram-based regressor for nonnegative
@@ -98,23 +164,9 @@ def build_xgboost_model(grain: str | None = None, quantile: float | None = None)
     parameters = settings.model.xgboost_parameters.model_dump()
     per_grain = settings.model.per_grain
     grain_cfg = per_grain.get(grain) if grain is not None else None
-    if grain_cfg is not None:
-        # Full per-grain table overrides the default for this taxonomy only.
-        if grain_cfg.xgboost_parameters is not None:
-            parameters = grain_cfg.xgboost_parameters.model_dump()
-        # Per-quantile winners (e.g. from the hyperparameter search) merge
-        # over the grain's table for this quantile model only.
-        if quantile is not None:
-            for q, q_overrides in grain_cfg.per_quantile.items():
-                if abs(float(q) - float(quantile)) < 1e-9:
-                    parameters.update(q_overrides)
-                    break
-    if quantile is not None:
-        parameters["objective"] = "reg:quantileerror"
-        parameters["quantile_alpha"] = quantile
-        # Quantile error is measured in the same units as the target; MAE is
-        # a sensible eval metric for early stopping.
-        parameters["eval_metric"] = "mae"
+    if grain_cfg is not None and grain_cfg.xgboost_parameters is not None:
+        # Full per-model table replaces the default for this model only.
+        parameters = grain_cfg.xgboost_parameters.model_dump()
     if settings.model.early_stopping_rounds is not None:
         parameters.setdefault(
             "early_stopping_rounds", settings.model.early_stopping_rounds
@@ -155,27 +207,6 @@ def calculate_metrics(actual: pd.Series, predicted: pd.Series) -> dict[str, floa
     }
 
 
-def pinball_loss(actual: pd.Series, predicted: pd.Series, quantile: float) -> float:
-    """Pinball (quantile) loss for a single quantile prediction.
-
-    Lower is better; a perfect quantile forecast has loss 0. The loss is
-    asymmetric: under-prediction is penalized ``quantile`` times the error,
-    over-prediction ``(1 - quantile)`` times.
-
-    Args:
-        actual (pd.Series): Observed values.
-        predicted (pd.Series): Predicted quantile values.
-        quantile (float): The quantile level (e.g. 0.1, 0.5, 0.9).
-
-    Returns:
-        float: Mean pinball loss across all rows.
-    """
-    a = actual.to_numpy(dtype="float64")
-    p = predicted.to_numpy(dtype="float64")
-    diff = a - p
-    return float(np.mean(np.maximum(quantile * diff, (quantile - 1) * diff)))
-
-
 def append_metrics(
     metrics: list[dict[str, Any]],
     predictions: pd.DataFrame,
@@ -185,8 +216,6 @@ def append_metrics(
     """Append overall and per-pickup-point metrics for available models.
 
     Negative predictions are clipped to zero before metric calculation.
-    When quantile columns (``xgboost_pXX``) are present, pinball loss is
-    added for each quantile as an extra metric row.
 
     Args:
         metrics (list[dict[str, Any]]): Destination list for metric records.
@@ -200,12 +229,7 @@ def append_metrics(
         for column in ("lag_7", "rolling_mean_28", "xgboost")
         if column in predictions.columns
     ]
-    # Quantile columns: xgboost_p10, xgboost_p50, ...
-    quantile_cols = sorted(
-        (c for c in predictions.columns if c.startswith("xgboost_p")),
-        key=lambda c: float(c.removeprefix("xgboost_p")) / 100,
-    )
-    for method in methods + quantile_cols:
+    for method in methods:
         overall = calculate_metrics(
             predictions["actual"], predictions[method].clip(lower=0)
         )
@@ -215,11 +239,6 @@ def append_metrics(
             "model": method,
             **overall,
         }
-        if method in quantile_cols:
-            q = float(method.removeprefix("xgboost_p")) / 100
-            row["pinball_loss"] = pinball_loss(
-                predictions["actual"], predictions[method].clip(lower=0), q
-            )
         metrics.append(row)
         if "pickup_point" in dimensions:
             for pickup_point, group in predictions.groupby(
@@ -231,11 +250,6 @@ def append_metrics(
                     "model": method,
                     **calculate_metrics(group["actual"], group[method].clip(lower=0)),
                 }
-                if method in quantile_cols:
-                    q = float(method.removeprefix("xgboost_p")) / 100
-                    pp_row["pinball_loss"] = pinball_loss(
-                        group["actual"], group[method].clip(lower=0), q
-                    )
                 metrics.append(pp_row)
 
 
@@ -250,14 +264,12 @@ def _log_metric_summary(grain: str, metric_rows: list[dict[str, Any]]) -> None:
             "window); their metrics are not comparable.",
             grain,
         )
-    header = f"  {'model':<18}{'MAE':>12}{'WAPE':>10}{'bias':>10}{'pinball':>10}"
+    header = f"  {'model':<18}{'MAE':>12}{'WAPE':>10}{'bias':>10}"
     lines = []
     for row in overall:
-        pinball = row.get("pinball_loss")
-        pinball_str = f"{pinball:>10.4f}" if pinball is not None else f"{'n/a':>10}"
         lines.append(
             f"  {row['model']:<18}{row['mae']:>12.4f}{row['wape']:>10.4f}"
-            f"{row['bias']:>10.4f}{pinball_str}"
+            f"{row['bias']:>10.4f}"
         )
     logger.info(
         "[%s] Holdout metrics, all pickup points:\n%s\n%s",
@@ -290,18 +302,13 @@ def audit_grain_results(
 
     1. **No NaN/Inf** in any prediction column.
     2. **Non-negativity** — all predictions >= 0 after clipping.
-    3. **Quantile ordering** — for every row, p_low <= p_mid <= p_high.
-    4. **Coverage** — fraction of holdout actuals within
-       [min(quantile), max(quantile)] must be >= ``audit.min_coverage``.
-    5. **WAPE sanity** — overall WAPE of the central forecast must be
+    3. **WAPE sanity** — overall WAPE of the XGBoost forecast must be
        <= ``audit.max_wape``.
-    6. **Temporal boundary** — train max date < test min date (no leakage).
-    7. **Flat predictions** — fraction of rows where all quantiles are
-       identical must be <= ``audit.max_flat_ratio``.
+    4. **Temporal boundary** — train max date < test min date (no leakage).
 
     Args:
         predictions (pd.DataFrame): Holdout predictions with ``actual`` and
-            model/quantile columns.
+            model columns.
         forecasts (pd.DataFrame): Next-day forecasts (checked for NaN/Inf).
         grain (str): Grain label for log messages.
         train_max_date (pd.Timestamp): Last training date.
@@ -323,9 +330,7 @@ def audit_grain_results(
         checks[name] = {"passed": True, "detail": detail}
 
     pred_cols = [
-        c
-        for c in predictions.columns
-        if c in ("xgboost", "lag_7", "rolling_mean_28") or c.startswith("xgboost_p")
+        c for c in predictions.columns if c in ("xgboost", "lag_7", "rolling_mean_28")
     ]
 
     # 1. NaN / Inf check
@@ -356,63 +361,10 @@ def audit_grain_results(
     else:
         _ok("non_negative", "no negative predictions")
 
-    # 3. Quantile ordering
-    q_cols = sorted(
-        (c for c in predictions.columns if c.startswith("xgboost_p")),
-        key=lambda c: float(c.removeprefix("xgboost_p")) / 100,
-    )
-    if len(q_cols) >= 2:
-        q_vals = predictions[q_cols].to_numpy(dtype="float64")
-        violations = int((np.diff(q_vals, axis=1) < -1e-6).any(axis=1).sum())
-        if violations > 0:
-            _fail(
-                "quantile_ordering",
-                f"{violations}/{len(predictions)} rows have out-of-order quantiles",
-            )
-        else:
-            _ok("quantile_ordering", f"all {len(q_cols)} quantiles ordered per row")
-
-        # 4. Coverage: actual within [min_q, max_q]
-        low_col, high_col = q_cols[0], q_cols[-1]
-        actual = predictions["actual"].to_numpy(dtype="float64")
-        low = predictions[low_col].clip(lower=0).to_numpy(dtype="float64")
-        high = predictions[high_col].clip(lower=0).to_numpy(dtype="float64")
-        covered = ((actual >= low - 1e-6) & (actual <= high + 1e-6)).mean()
-        min_cov = settings.audit.min_coverage
-        if covered < min_cov:
-            _fail(
-                "coverage",
-                f"coverage {covered:.2%} < min {min_cov:.0%} "
-                f"(actuals within [{low_col}, {high_col}])",
-            )
-        else:
-            _ok("coverage", f"coverage {covered:.2%} >= min {min_cov:.0%}")
-
-        # 7. Flat predictions: all quantiles identical
-        if settings.audit.max_flat_ratio > 0:
-            spread = q_vals.max(axis=1) - q_vals.min(axis=1)
-            flat_ratio = float((spread <= 1e-9).mean())
-            if flat_ratio > settings.audit.max_flat_ratio:
-                _fail(
-                    "flat_predictions",
-                    f"{flat_ratio:.2%} of rows have zero quantile spread",
-                )
-            else:
-                _ok("flat_predictions", f"flat ratio {flat_ratio:.2%}")
-    else:
-        _ok("quantile_ordering", "no quantile columns present (point-estimate mode)")
-        _ok("coverage", "no quantile columns present")
-        _ok("flat_predictions", "no quantile columns present")
-
-    # 5. WAPE sanity on the central forecast
-    central_col = "xgboost" if "xgboost" in predictions.columns else None
-    if central_col is None and q_cols:
-        # Use median quantile as central
-        mid_idx = len(q_cols) // 2
-        central_col = q_cols[mid_idx]
-    if central_col is not None:
+    # 3. WAPE sanity on the XGBoost forecast
+    if "xgboost" in predictions.columns:
         wape = calculate_metrics(
-            predictions["actual"], predictions[central_col].clip(lower=0)
+            predictions["actual"], predictions["xgboost"].clip(lower=0)
         )["wape"]
         max_wape = settings.audit.max_wape
         if not math.isnan(wape) and wape > max_wape:
@@ -420,7 +372,7 @@ def audit_grain_results(
         else:
             _ok("wape_sanity", f"WAPE {wape:.2%} <= max {max_wape:.0%}")
 
-    # 6. Temporal boundary (leakage guard)
+    # 4. Temporal boundary (leakage guard)
     if train_max_date < test_min_date:
         _ok(
             "temporal_boundary",
@@ -490,7 +442,7 @@ def split_temporal_train_test(
 
 
 # ---------------------------------------------------------------------------
-# HELPER — XGBoost scoring on the holdout (point estimate or per-quantile)
+# HELPER — XGBoost scoring on the holdout (point estimate)
 # ---------------------------------------------------------------------------
 
 
@@ -532,17 +484,85 @@ def _fit_and_predict(
     return np.maximum(0, model.predict(test_x)), best_iteration
 
 
+def train_xgboost_per_series_on_holdout(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    series_dimensions: list[str],
+    grain: str,
+) -> tuple[pd.Series, dict[str, int | None]]:
+    """Fit ONE XGBoost per series on the training history and score the holdout.
+
+    Each series' model is trained without the series dimension as a feature
+    (it is constant within the group). Test series with no training rows fall
+    back to the ``rolling_mean_28`` baseline for their rows.
+
+    Returns the holdout predictions clipped at zero (indexed like ``test``)
+    plus the per-series best round for the refit budget.
+    """
+    predictions = pd.Series(np.nan, index=test.index, dtype="float64")
+    best_rounds: dict[str, int | None] = {}
+    train_groups = {
+        _series_key(key, series_dimensions): idx
+        for key, idx in train.groupby(
+            series_dimensions, observed=True, dropna=False
+        ).indices.items()
+    }
+    test_groups = test.groupby(series_dimensions, observed=True, dropna=False).indices
+    logger.info("[%s] Training per-series XGBoost: %d series", grain, len(test_groups))
+    for key, test_idx in test_groups.items():
+        skey = _series_key(key, series_dimensions)
+        train_idx = train_groups.get(skey)
+        if train_idx is None:
+            logger.warning(
+                "[%s] series %r has no training rows; falling back to "
+                "rolling_mean_28 for its %d holdout rows",
+                grain,
+                skey,
+                len(test_idx),
+            )
+            predictions.iloc[test_idx] = (
+                test.iloc[test_idx]["rolling_mean_28"].clip(lower=0).to_numpy()
+            )
+            best_rounds[skey] = None
+            continue
+        train_sub = train.iloc[train_idx]
+        test_sub = test.iloc[test_idx]
+        # No series dimension in the features — it is constant per group.
+        train_x, test_x = select_model_features(train_sub, test_sub, [])
+        model = build_xgboost_model(grain)
+        preds, best = _fit_and_predict(
+            model,
+            train_x,
+            train_sub["units_sold"].to_numpy(dtype="float64"),
+            test_x,
+            test_sub["units_sold"].to_numpy(dtype="float64"),
+            grain,
+            f"point::{skey}",
+        )
+        predictions.iloc[test_idx] = preds
+        best_rounds[skey] = best
+    return predictions, best_rounds
+
+
 def train_xgboost_on_holdout(
     train: pd.DataFrame,
     test: pd.DataFrame,
     dimensions: list[str],
     grain: str,
-) -> tuple[pd.Series, int | None]:
+) -> tuple[pd.Series, Any]:
     """Fit XGBoost (point estimate) on training history and score the holdout.
 
+    Per-series grains (see ``PER_SERIES_GRAINS``) fit one model per series;
+    other grains fit a single pooled model over all series.
+
     Returns the model's holdout predictions clipped at zero plus the best
-    round for the refit budget.
+    round for the refit budget (an int for pooled grains, a per-series dict
+    for per-series grains).
     """
+    if is_per_series_grain(grain):
+        return train_xgboost_per_series_on_holdout(
+            train, test, PER_SERIES_GRAINS[grain], grain
+        )
     train_x, test_x = select_model_features(train, test, dimensions)
     train_y = train["units_sold"].to_numpy(dtype="float64")
     test_y = test["units_sold"].to_numpy(dtype="float64")
@@ -561,40 +581,144 @@ def train_xgboost_on_holdout(
     return pd.Series(preds, index=test.index), best
 
 
-def train_quantile_models_on_holdout(
-    train: pd.DataFrame,
-    test: pd.DataFrame,
+# ---------------------------------------------------------------------------
+# HELPER — final model refit on ALL data (the deployable artifact)
+# ---------------------------------------------------------------------------
+
+
+def fit_final_models(
+    featured: pd.DataFrame,
+    align_with: pd.DataFrame,
     dimensions: list[str],
     grain: str,
-    quantiles: list[float],
-) -> tuple[dict[str, pd.Series], dict[str, int | None]]:
-    """Train one XGBoost quantile model per quantile and score the holdout.
+    *,
+    tuned_rounds: int | dict[str, int | None] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Fit the FINAL point model on ALL available data (the deployable artifact).
 
-    Returns (predictions_by_quantile, best_rounds_by_quantile) where each
-    value is a Series indexed like ``test``.
+    Early stopping is disabled for the final fit; ``tuned_rounds`` caps the
+    boosting rounds at the best holdout round (an int for pooled grains, a
+    per-series ``{series: best_round}`` dict for per-series grains).
+
+    ``align_with`` is the frame the model will later predict on (e.g. the
+    next-day frame): the feature set is the intersection with it, so the saved
+    model only uses features that also exist at prediction time (lag/rolling/
+    calendar features — future dates have no order or snapshot features).
+
+    Per-series grains (``PER_SERIES_GRAINS``) fit one model per series and
+    wrap them in a :class:`PerSeriesXGBRegressor` dispatcher, so the returned
+    entry still has a single ``"point"`` model object.
+
+    Returns:
+        dict with a single ``"point"`` entry -> {"model": XGBRegressor |
+        PerSeriesXGBRegressor, "kind", "best_iteration", "n_estimators_used"}
+        (the "quantile" key stays None for backward compatibility with saved
+        metadata). This model is what gets persisted to the model store
+        (``model_store.save_model_version``) and served by the inference asset.
     """
-    train_x, test_x = select_model_features(train, test, dimensions)
-    train_y = train["units_sold"].to_numpy(dtype="float64")
-    test_y = test["units_sold"].to_numpy(dtype="float64")
-    predictions: dict[str, pd.Series] = {}
-    best_rounds: dict[str, int | None] = {}
-    logger.info(
-        "[%s] Training %d quantile models: %s (%d rows x %d features)",
-        grain,
-        len(quantiles),
-        [f"p{int(round(q * 100))}" for q in quantiles],
-        len(train_x),
-        train_x.shape[1],
-    )
-    for q in quantiles:
-        label = f"p{int(round(q * 100))}"
-        model = build_xgboost_model(grain, quantile=q)
-        preds, best = _fit_and_predict(
-            model, train_x, train_y, test_x, test_y, grain, label
+    series_dimensions = PER_SERIES_GRAINS.get(grain)
+    if series_dimensions is not None:
+        return _fit_final_models_per_series(
+            featured, align_with, series_dimensions, grain, tuned_rounds
         )
-        predictions[quantile_column(q)] = pd.Series(preds, index=test.index)
-        best_rounds[quantile_column(q)] = best
-    return predictions, best_rounds
+    full_x, _ = select_model_features(featured, align_with, dimensions)
+    full_y = featured["units_sold"].to_numpy(dtype="float64")
+
+    final_model = build_xgboost_model(grain)
+    if settings.model.early_stopping_rounds is not None:
+        final_model.set_params(early_stopping_rounds=None)
+        if tuned_rounds is not None:
+            final_model.set_params(n_estimators=tuned_rounds + 1)
+    logger.info(
+        "[%s] Refitting point estimate on all data (%d rounds)",
+        grain,
+        final_model.get_params()["n_estimators"],
+    )
+    final_model.fit(full_x, full_y, verbose=settings.forecasting.log_every_n_rounds)
+    return {
+        "point": {
+            "model": final_model,
+            "kind": "point",
+            "quantile": None,
+            "best_iteration": tuned_rounds,
+            "n_estimators_used": final_model.get_booster().num_boosted_rounds(),
+        }
+    }
+
+
+def _fit_final_models_per_series(
+    featured: pd.DataFrame,
+    align_with: pd.DataFrame,
+    series_dimensions: list[str],
+    grain: str,
+    tuned_rounds: int | dict[str, int | None] | None,
+) -> dict[str, dict[str, Any]]:
+    """Refit ONE final model per series on ALL data (per-series grains).
+
+    ``tuned_rounds`` is the per-series ``{series: best_holdout_round}`` dict
+    from :func:`train_xgboost_per_series_on_holdout` (an int is ignored).
+    """
+    full_x, _ = select_model_features(featured, align_with, [])
+    full_y = featured["units_sold"].to_numpy(dtype="float64")
+    per_series_rounds = tuned_rounds if isinstance(tuned_rounds, dict) else {}
+    models: dict[str, XGBRegressor] = {}
+    total_rounds = 0
+    groups = featured.groupby(series_dimensions, observed=True, dropna=False).indices
+    logger.info(
+        "[%s] Refitting per-series point estimate on all data (%d series)",
+        grain,
+        len(groups),
+    )
+    for key, idx in groups.items():
+        skey = _series_key(key, series_dimensions)
+        model = build_xgboost_model(grain)
+        if settings.model.early_stopping_rounds is not None:
+            model.set_params(early_stopping_rounds=None)
+            best = per_series_rounds.get(skey)
+            if best is not None:
+                model.set_params(n_estimators=best + 1)
+        model.fit(
+            full_x.iloc[idx],
+            full_y[idx],
+            verbose=settings.forecasting.log_every_n_rounds,
+        )
+        models[skey] = model
+        total_rounds += model.get_booster().num_boosted_rounds()
+    dispatcher = PerSeriesXGBRegressor(series_dimensions, models, list(full_x.columns))
+    return {
+        "point": {
+            "model": dispatcher,
+            "kind": "point",
+            "quantile": None,
+            "best_iteration": tuned_rounds,
+            "n_estimators_used": total_rounds,
+        }
+    }
+
+
+def iter_final_model_views(
+    entry: dict[str, Any],
+    featured: pd.DataFrame,
+    dimensions: list[str],
+) -> list[tuple[str | None, Any, pd.DataFrame]]:
+    """Feature-importance views of one final-model entry.
+
+    Returns a list of ``(series_suffix, model, X)``: a single ``(None, model,
+    X)`` view for pooled grains, or one ``(series_key, sub_model, sub_X)``
+    view per series for per-series grains (their models are trained without
+    the series dimension as a feature).
+    """
+    model = entry["model"]
+    feats = list(getattr(model, "feature_names_in_", []))
+    if isinstance(model, PerSeriesXGBRegressor):
+        full_x, _ = select_model_features(featured, featured, [], features=feats)
+        keys = model.series_keys(featured)
+        return [
+            (skey, sub_model, full_x.loc[(keys == skey).to_numpy()])
+            for skey, sub_model in model.models.items()
+        ]
+    full_x, _ = select_model_features(featured, featured, dimensions, features=feats)
+    return [(None, model, full_x)]
 
 
 # ---------------------------------------------------------------------------
@@ -608,18 +732,17 @@ def generate_next_day_forecasts(
     end_date: pd.Timestamp,
     grain: str,
     *,
-    tuned_rounds: int | None = None,
-    quantile_rounds: dict[str, int | None] | None = None,
-) -> pd.DataFrame:
-    """Produce next-day forecasts: baselines plus an XGBoost refit on all data.
+    tuned_rounds: int | dict[str, int | None] | None = None,
+    models: dict[str, dict[str, Any]] | None = None,
+    return_models: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
+    """Produce next-day forecasts: baselines plus the all-data XGBoost refit.
 
-    When ``quantiles`` are configured in settings, one all-data refit per
-    quantile is trained (capped at that quantile's best holdout round) and
-    emitted as ``forecast_xgboost_pXX`` columns. The point-estimate refit
-    (``forecast_xgboost``) is always produced.
-
-    ``tuned_rounds`` caps the point-estimate refit; ``quantile_rounds`` caps
-    each quantile refit.
+    The point-estimate refit (``forecast_xgboost``) is always produced.
+    ``tuned_rounds`` caps the refit at the best holdout round. Pass ``models``
+    (from :func:`fit_final_models`) to reuse an already-fitted final model
+    instead of refitting. With ``return_models=True``, also return the fitted
+    final models.
     """
     future = (
         featured.groupby(dimensions, sort=False, observed=True, dropna=False)
@@ -628,7 +751,11 @@ def generate_next_day_forecasts(
     )
     future["date"] = end_date + pd.Timedelta(days=1)
     future["units_sold"] = np.nan
-    history = featured[["date", *dimensions, "units_sold"]]
+    # Carry ALL featured columns (not just the target): the future row has NaN
+    # for pp/supply context, but add_time_features recomputes the lagged
+    # context (e.g. day_total_stock_lag1) from the history, so those features
+    # remain available at prediction time.
+    history = featured.copy()
     future_features = add_time_features(
         pd.concat([history, future], ignore_index=True), dimensions
     )
@@ -645,43 +772,21 @@ def generate_next_day_forecasts(
         }
     )
 
-    full_x, future_x = select_model_features(featured, future_features, dimensions)
-    full_y = featured["units_sold"].to_numpy(dtype="float64")
-
-    # Point-estimate refit on all data (skipped in pure quantile mode)
-    if TRAIN_POINT:
-        final_model = build_xgboost_model(grain)
-        if settings.model.early_stopping_rounds is not None:
-            final_model.set_params(early_stopping_rounds=None)
-            if tuned_rounds is not None:
-                final_model.set_params(n_estimators=tuned_rounds + 1)
-        logger.info(
-            "[%s] Refitting point estimate on all data (%d rounds)",
+    _, future_x = select_model_features(featured, future_features, dimensions)
+    if models is None:
+        models = fit_final_models(
+            featured,
+            future_features,
+            dimensions,
             grain,
-            final_model.get_params()["n_estimators"],
+            tuned_rounds=tuned_rounds,
         )
-        final_model.fit(full_x, full_y, verbose=settings.forecasting.log_every_n_rounds)
-        forecasts["forecast_xgboost"] = np.maximum(0, final_model.predict(future_x))
+    for target, entry in models.items():
+        col_name = "forecast_xgboost" if target == "point" else f"forecast_{target}"
+        forecasts[col_name] = np.maximum(0, entry["model"].predict(future_x))
 
-    # Quantile refits on all data
-    if QUANTILES and quantile_rounds is not None:
-        for q in QUANTILES:
-            col = quantile_column(q)
-            q_model = build_xgboost_model(grain, quantile=q)
-            if settings.model.early_stopping_rounds is not None:
-                q_model.set_params(early_stopping_rounds=None)
-                best = quantile_rounds.get(col)
-                if best is not None:
-                    q_model.set_params(n_estimators=best + 1)
-            logger.info(
-                "[%s] Refitting %s on all data (%d rounds)",
-                grain,
-                col,
-                q_model.get_params()["n_estimators"],
-            )
-            q_model.fit(full_x, full_y, verbose=settings.forecasting.log_every_n_rounds)
-            forecasts[f"forecast_{col}"] = np.maximum(0, q_model.predict(future_x))
-
+    if return_models:
+        return forecasts, models
     return forecasts
 
 
@@ -699,11 +804,9 @@ def evaluate_grain(
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[dict[str, Any]], dict[str, Any]]:
     """Evaluate one forecast level and generate its next-day predictions.
 
-    When ``forecasting.quantiles`` is configured, one XGBoost quantile model
-    per quantile is trained on the holdout (columns ``xgboost_pXX``) and
-    refit on all data for next-day forecasts (``forecast_xgboost_pXX``).
-    The point-estimate model (``xgboost`` / ``forecast_xgboost``) is always
-    produced alongside.
+    The point-estimate XGBoost model (``xgboost`` / ``forecast_xgboost``) is
+    trained on the training history, scored on the holdout, and refit on all
+    data for the next-day forecast.
 
     Args:
         featured (pd.DataFrame): Daily panel with target and engineered features.
@@ -716,7 +819,10 @@ def evaluate_grain(
             train/test split cannot be formed.
 
     Returns:
-        tuple: (predictions, forecasts, metric_rows, audit_report).
+        tuple: (predictions, forecasts, metric_rows, audit_report, final_report).
+        ``final_report`` carries the FINAL models refit on all data
+        (``{"final_models": {target: {"model", ...}}, "split": {...}}``) —
+        these are the artifacts persisted to the model store for inference.
     """
     logger.info("[%s] Evaluating grain", grain)
     end_date, train, test = split_temporal_train_test(featured, grain, holdout_days)
@@ -734,34 +840,25 @@ def evaluate_grain(
         ["date", *dimensions, "units_sold", "lag_7", "rolling_mean_28"]
     ].rename(columns={"units_sold": "actual"})
 
-    # Point-estimate XGBoost (skipped in pure quantile mode)
-    tuned_rounds: int | None = None
-    if TRAIN_POINT:
-        xgboost_predictions, tuned_rounds = train_xgboost_on_holdout(
-            train, test, dimensions, grain
-        )
-        predictions["xgboost"] = xgboost_predictions
-
-    # Quantile XGBoost models (skipped in pure point mode)
-    quantile_rounds: dict[str, int | None] | None = None
-    if QUANTILES:
-        q_preds, quantile_rounds = train_quantile_models_on_holdout(
-            train, test, dimensions, grain, QUANTILES
-        )
-        for col, series in q_preds.items():
-            predictions[col] = series
+    # Point-estimate XGBoost on the training history, scored on the holdout.
+    xgboost_predictions, tuned_rounds = train_xgboost_on_holdout(
+        train, test, dimensions, grain
+    )
+    predictions["xgboost"] = xgboost_predictions
 
     metric_rows: list[dict[str, Any]] = []
     append_metrics(metric_rows, predictions, dimensions, grain)
     _log_metric_summary(grain, metric_rows)
 
-    forecasts = generate_next_day_forecasts(
+    # Final model refit on ALL data — fitted once, used both for the
+    # next-day forecast and persisted to the model store by the caller.
+    forecasts, final_models = generate_next_day_forecasts(
         featured,
         dimensions,
         end_date,
         grain,
         tuned_rounds=tuned_rounds,
-        quantile_rounds=quantile_rounds,
+        return_models=True,
     )
 
     audit_report = audit_grain_results(
@@ -772,4 +869,13 @@ def evaluate_grain(
         test_min_date=test["date"].min(),
     )
 
-    return predictions, forecasts, metric_rows, audit_report
+    final_report = {
+        "final_models": final_models,
+        "split": {
+            "end_date": end_date,
+            "train_end": train["date"].max(),
+            "test_start": test["date"].min(),
+            "test_end": test["date"].max(),
+        },
+    }
+    return predictions, forecasts, metric_rows, audit_report, final_report

@@ -28,7 +28,6 @@ from plotly.subplots import make_subplots
 
 from dagster_data_mining.defs.data_quality.data_quality import (
     AVAILABILITY_STATUS_ORDER,
-    CATEGORY_LABELS,
     category_totals,
     rule_category,
     rule_label,
@@ -134,12 +133,24 @@ _RULE_TEXT = {
 def _ref_line(fig: go.Figure, x: float, text: str) -> None:
     """Dashed vertical reference line with its label above the plot area."""
     fig.add_shape(
-        type="line", x0=x, x1=x, y0=0, y1=1, xref="x", yref="paper",
+        type="line",
+        x0=x,
+        x1=x,
+        y0=0,
+        y1=1,
+        xref="x",
+        yref="paper",
         line=dict(color=CHARCOAL, width=1.5, dash="dash"),
     )
     fig.add_annotation(
-        x=x, y=1.0, xref="x", yref="paper", text=text, showarrow=False,
-        yanchor="bottom", font=dict(size=11, color=CHARCOAL),
+        x=x,
+        y=1.0,
+        xref="x",
+        yref="paper",
+        text=text,
+        showarrow=False,
+        yanchor="bottom",
+        font=dict(size=11, color=CHARCOAL),
     )
 
 
@@ -194,7 +205,15 @@ _PLOTLY_TEMPLATE = go.layout.Template(
 )
 
 _SKIP_KEYS = {"rows_before", "rows_after", "rows_removed_total"}
-_WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+_WEEKDAYS = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+]
 
 
 def pretty(name: str) -> str:
@@ -395,7 +414,11 @@ def fig_cleaning_rules(issues: dict[str, Any]) -> go.Figure | None:
         labels={"rows": "rows affected", "rule": "", "cat": "operation"},
         text=df["rows"].map("{:,}".format),
         title="Rows affected per cleaning rule"
-        + ("<br><sup>log scale · a row can trigger several rules, so bars overlap</sup>" if log_x else ""),
+        + (
+            "<br><sup>log scale · a row can trigger several rules, so bars overlap</sup>"
+            if log_x
+            else ""
+        ),
         log_x=log_x,
     )
     fig.update_traces(
@@ -620,7 +643,9 @@ def _status_donut(counts: pd.Series, unit_label: str, title: str) -> go.Figure:
             ),
             textinfo="none",
             customdata=[STATUS_DISPLAY.get(s, str(s)) for s in counts.index],
-            hovertemplate="<b>%{customdata}</b><br>%{value:,} " + unit_label + "<br>%{percent}<extra></extra>",
+            hovertemplate="<b>%{customdata}</b><br>%{value:,} "
+            + unit_label
+            + "<br>%{percent}<extra></extra>",
             domain=dict(x=[0, 0.46]),
         )
     )
@@ -628,7 +653,9 @@ def _status_donut(counts: pd.Series, unit_label: str, title: str) -> go.Figure:
         title=f"{title}<br><sup>{total:,} observed {unit_label}</sup>",
         height=320,
         margin=dict(l=4, r=4, t=8, b=8),
-        legend=dict(orientation="v", x=0.5, y=0.5, yanchor="middle", font=dict(size=12)),
+        legend=dict(
+            orientation="v", x=0.5, y=0.5, yanchor="middle", font=dict(size=12)
+        ),
     )
     return fig
 
@@ -680,7 +707,9 @@ def fig_status_counts(availability: pd.DataFrame) -> go.Figure:
 def fig_branch_status_counts(branch: pd.DataFrame) -> go.Figure:
     """Branch-day status distribution — what the product-day aggregate hides."""
     return _status_donut(
-        _status_counts(branch), "branch-days", "Availability status, share of branch-days"
+        _status_counts(branch),
+        "branch-days",
+        "Availability status, share of branch-days",
     )
 
 
@@ -1269,7 +1298,8 @@ def _reliability_findings(
         miss = {c: v for c, v in prof["missing_per_column"].items() if v > 0}
         if miss:
             top = ", ".join(
-                f"{c} ({v:,})" for c, v in sorted(miss.items(), key=lambda kv: -kv[1])[:3]
+                f"{c} ({v:,})"
+                for c, v in sorted(miss.items(), key=lambda kv: -kv[1])[:3]
             )
             cards.append(
                 _insight_card(
@@ -1338,7 +1368,8 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
     def weekday() -> str:
         day = avail["snapshot_date"].dt.day_name()
         rate = (
-            avail["status"].isin(_UNAVAILABLE).groupby(day).mean().reindex(_WEEKDAYS) * 100
+            avail["status"].isin(_UNAVAILABLE).groupby(day).mean().reindex(_WEEKDAYS)
+            * 100
         ).dropna()
         hi_d, lo_d = rate.idxmax(), rate.idxmin()
         if rate.max() - rate.min() >= 2:
@@ -1397,9 +1428,7 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
             return None
         by_cat = df.groupby("main_category")["disc"].agg(["median", "size"])
         by_cat = by_cat[by_cat["size"] >= 500]
-        text = (
-            f"The typical listed product-day is discounted {df['disc'].median():.0f}% off the original price. "
-        )
+        text = f"The typical listed product-day is discounted {df['disc'].median():.0f}% off the original price. "
         if len(by_cat) >= 2:
             text += (
                 f"Deepest median discount: {by_cat['median'].idxmax()} ({by_cat['median'].max():.0f}%); "
@@ -1407,7 +1436,9 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
             )
         text += "Prices are averaged across branches before the discount is computed."
         return _insight_card(
-            "info", f"Median discount is {df['disc'].median():.0f}% off the original price", text
+            "info",
+            f"Median discount is {df['disc'].median():.0f}% off the original price",
+            text,
         )
 
     for fn in (status_mix, coverage, weekday, branches, sellthrough, discounts):
@@ -1430,7 +1461,12 @@ def key_findings_html(
     amber = review, red = needs action.
     """
     groups = (
-        ("Data reliability", _reliability_findings(overview, clean_profiles, issues_by_dataset, validation)),
+        (
+            "Data reliability",
+            _reliability_findings(
+                overview, clean_profiles, issues_by_dataset, validation
+            ),
+        ),
         ("Availability", _availability_findings(avail, branch)),
     )
     out = []
@@ -1497,7 +1533,9 @@ def cleaning_effect_table(
             if "(%)" in metric:
                 change, unit = clean_value - raw_value, "points"
             else:
-                change = 100 * (clean_value - raw_value) / raw_value if raw_value else np.nan
+                change = (
+                    100 * (clean_value - raw_value) / raw_value if raw_value else np.nan
+                )
                 unit = "%"
             rows.append(
                 {
@@ -1530,9 +1568,7 @@ def cleaning_effect_html(effect: pd.DataFrame) -> str:
     )
 
 
-def fig_demand_vs_stock(
-    branch: pd.DataFrame, min_days: int | None = None
-) -> go.Figure:
+def fig_demand_vs_stock(branch: pd.DataFrame, min_days: int | None = None) -> go.Figure:
     """Per concept: how often it runs out vs how often it sits unsold.
 
     Computed on branch-days with known stock. The dashed lines are medians
@@ -1797,9 +1833,11 @@ def _render_item(
         item.update_layout(title=None)
         head = ""
         if heading:
-            head = f'<div class="chart-head"><h4>{heading}</h4>' + (
-                f"<p>{sub}</p>" if sub else ""
-            ) + "</div>"
+            head = (
+                f'<div class="chart-head"><h4>{heading}</h4>'
+                + (f"<p>{sub}</p>" if sub else "")
+                + "</div>"
+            )
         plot = item.to_html(
             full_html=False,
             include_plotlyjs=(not plotly_inlined),

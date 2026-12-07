@@ -504,3 +504,75 @@ def build_daily_panel(
         .sort_values([*dimensions, "date"])
         .reset_index(drop=True)
     )
+
+
+CONCEPT_LOOKBACK_DAYS = settings.forecasting.concept_lookback_days
+
+
+def prepare_grain_features(
+    daily_sales: pd.DataFrame,
+    pp_features: pd.DataFrame | None,
+    supply_features: pd.DataFrame | None,
+    grain: str,
+    dimensions: list[str],
+    *,
+    concept_lookback_days: int = CONCEPT_LOOKBACK_DAYS,
+    max_rows: int = MAX_PANEL_ROWS,
+) -> pd.DataFrame:
+    """Build the featured panel for one grain — the SINGLE preparation path.
+
+    Shared by training (``forecast_evaluation``) and inference
+    (``forecast_inference``) so both always see identical features: uploading
+    new raw data and re-materializing the upstream assets is enough, there is
+    no separate inference preparation to drift out of sync.
+
+    Steps: optional concept-lookback window (``pickup_point_product_concept``
+    only) -> daily aggregation to the grain -> dense panel -> merge
+    pickup-point daily features (when the grain has a pickup_point dimension)
+    -> merge day-level supply features -> time features.
+
+    Raises:
+        PanelSizeLimitError: If the dense panel would exceed ``max_rows``.
+    """
+    from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
+        add_time_features,
+    )
+
+    level_sales = daily_sales
+    if grain == "pickup_point_product_concept":
+        recent_cutoff = daily_sales["date"].max() - pd.Timedelta(
+            days=concept_lookback_days - 1
+        )
+        level_sales = daily_sales.loc[daily_sales["date"] >= recent_cutoff]
+
+    daily = level_sales.groupby(
+        ["date", *dimensions],
+        as_index=False,
+        observed=True,
+        dropna=False,
+    ).agg(units_sold=("units_sold", "sum"))
+
+    # Rows with a missing series key (e.g. products with no main_category)
+    # would form a "nan" series — every grain needs a known series, drop them.
+    null_key = daily[dimensions].isna().any(axis=1)
+    if null_key.any():
+        per_dim = {d: int(daily[d].isna().sum()) for d in dimensions}
+        logger.info(
+            "[%s] dropping %d aggregated rows with a missing series key %s",
+            grain,
+            int(null_key.sum()),
+            per_dim,
+        )
+        daily = daily.loc[~null_key]
+
+    panel = build_daily_panel(daily, dimensions, max_rows=max_rows)
+
+    # Business-context features (orders, discounts, expiry urgency, ...)
+    # merged on date + pickup_point — only for grains with that dimension.
+    if "pickup_point" in dimensions and pp_features is not None:
+        panel = panel.merge(pp_features, on=["date", "pickup_point"], how="left")
+    # Day-level supply features (from snapshots) merged on date.
+    if supply_features is not None:
+        panel = panel.merge(supply_features, on="date", how="left")
+
+    return add_time_features(panel, dimensions)

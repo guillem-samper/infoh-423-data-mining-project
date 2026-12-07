@@ -17,9 +17,11 @@ validation, daily aggregation) stay here on purpose so the changes remain
 visible in this branch.
 """
 
+import importlib.metadata
 import json
 import logging
 import os
+import platform
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,10 +33,10 @@ from dagster import AssetExecutionContext, Output, asset
 from dagster_data_mining.defs.sales_forecasting.data_preparation import (
     PanelSizeLimitError,
     aggregate_daily_sales,
-    build_daily_panel,
     build_daily_supply_features,
     build_pickup_point_daily_features,
     make_discount_summary,
+    prepare_grain_features,
     prepare_order_lines,
 )
 from dagster_data_mining.defs.sales_forecasting.hyperparameter_search import (
@@ -48,11 +50,15 @@ from dagster_data_mining.defs.sales_forecasting.data_summaries import (
     make_snapshot_sellthrough_summary,
     make_top_status_summary,
 )
-from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
-    add_time_features,
+from dagster_data_mining.defs.sales_forecasting.model import (
+    NUMERIC_FEATURES,
+    evaluate_grain,
+    iter_final_model_views,
 )
-from dagster_data_mining.defs.sales_forecasting.model import evaluate_grain
+from dagster_data_mining.defs.sales_forecasting.model_store import save_model_version
 from dagster_data_mining.defs.sales_forecasting.visualization import (
+    build_feature_importance_figure,
+    build_model_figures,
     build_test_predictions_figure,
 )
 from dagster_data_mining.load_config import settings
@@ -60,7 +66,6 @@ from dagster_data_mining.load_config import settings
 logger = logging.getLogger(__name__)
 
 CONCEPT_LOOKBACK_DAYS = settings.forecasting.concept_lookback_days
-FORECAST_GRAINS = list(settings.forecasting.forecast_grains)
 
 
 def _resolve_run_folder(context: AssetExecutionContext) -> tuple[str, str]:
@@ -131,8 +136,6 @@ def _output_dir(context: AssetExecutionContext) -> Path:
         "run_id": stamp["run_id"],
         "run_timestamp": stamp["run_timestamp"],
         "quick_mode": settings.forecasting.quick_mode,
-        "forecast_mode": settings.forecasting.forecast_mode,
-        "quantiles": settings.forecasting.quantiles,
         "output_dir": str(run_dir),
     }
     with (run_dir / "_run_info.json").open("w", encoding="utf-8") as f:
@@ -158,6 +161,13 @@ def _save_parquet(
         df["run_id"] = stamp["run_id"]
     df.to_parquet(output_path, index=False)
     logger.info("Saved %s (%d rows)", output_path, len(df))
+
+
+def _figure_stem(*parts: str) -> str:
+    """Sanitize a figure file stem: snake_case, no path separators."""
+    return "__".join(
+        p.replace("/", "_").replace(" ", "_").replace("|", "_") for p in parts
+    )
 
 
 def _save_csv(
@@ -314,6 +324,127 @@ def forecast_daily_supply_features(
     )
 
 
+def _save_grain_model(
+    context: AssetExecutionContext,
+    grain: str,
+    dimensions: list[str],
+    featured: pd.DataFrame,
+    metric_rows: list[dict[str, Any]],
+    final_report: dict[str, Any],
+    run_stamp: dict[str, str],
+) -> dict[str, Any]:
+    """Persist one grain's final all-data models to the model store.
+
+    Saves the payload (fitted estimators + exact feature list) as
+    ``<model_storage_dir>/<grain>/<ts>_<run_id8>__<grain>.joblib`` and the
+    metadata (features, per-target params, holdout metrics, data range, config
+    snapshot, library versions) as the matching ``.json``; ``latest.json``
+    then points at this version. Skipped in quick mode (sanity-check models
+    must never be served).
+    """
+    if settings.forecasting.quick_mode:
+        context.log.warning(
+            "[%s] quick_mode is ON — final model NOT saved to the model store "
+            "(sanity check only)",
+            grain,
+        )
+        return {"grain": grain, "saved": False, "reason": "quick_mode"}
+
+    # Ground truth: the features the fitted final models actually use (the
+    # next-day frame only has lag/rolling/calendar features, so the final
+    # models are trained on that intersection — not on pp/supply features).
+    fitted = final_report["final_models"]
+    feature_sets = {
+        tuple(getattr(e["model"], "feature_names_in_", [])) for e in fitted.values()
+    }
+    if len(feature_sets) > 1:
+        context.log.warning(
+            "[%s] targets trained on different feature sets: %s", grain, feature_sets
+        )
+    feature_names = list(next(iter(feature_sets))) if feature_sets else []
+    split = final_report["split"]
+    payload = {
+        "grain": grain,
+        "model_name": grain,
+        "dimensions": list(dimensions),
+        "feature_names": feature_names,
+        "targets": {
+            target: {"model": entry["model"], "kind": entry["kind"]}
+            for target, entry in final_report["final_models"].items()
+        },
+    }
+    targets_meta: dict[str, Any] = {}
+    for target, entry in final_report["final_models"].items():
+        # Holdout metrics for this target: the overall ("ALL") row whose
+        # model column matches the target's prediction column.
+        pred_col = "xgboost" if target == "point" else target
+        overall = next(
+            (
+                r
+                for r in metric_rows
+                if r.get("model") == pred_col and r.get("pickup_point") == "ALL"
+            ),
+            {},
+        )
+        targets_meta[target] = {
+            "kind": entry["kind"],
+            "params": entry["model"].get_params(),
+            "best_iteration": entry["best_iteration"],
+            "n_estimators_used": entry["n_estimators_used"],
+            "holdout_metrics": {
+                k: v
+                for k, v in overall.items()
+                if k not in ("grain", "pickup_point", "model")
+            },
+        }
+    metadata = {
+        "grain": grain,
+        "dimensions": list(dimensions),
+        "features": feature_names,
+        "targets": targets_meta,
+        "data": {
+            "start_date": str(featured["date"].min().date()),
+            "end_date": str(pd.Timestamp(split["end_date"]).date()),
+            "train_end_date": str(pd.Timestamp(split["train_end"]).date()),
+            "test_start": str(pd.Timestamp(split["test_start"]).date()),
+            "test_end": str(pd.Timestamp(split["test_end"]).date()),
+            "rows": int(len(featured)),
+        },
+        "config": {
+            "holdout_days": settings.forecasting.holdout_days,
+            "quick_mode": settings.forecasting.quick_mode,
+            "early_stopping_rounds": settings.model.early_stopping_rounds,
+            "feature_lags": settings.feature_engineering.feature_lags,
+            "rolling_windows": settings.feature_engineering.rolling_windows,
+            "concept_lookback_days": settings.forecasting.concept_lookback_days,
+            "numeric_features": list(NUMERIC_FEATURES),
+        },
+        "library_versions": {
+            "python": platform.python_version(),
+            **{
+                pkg: importlib.metadata.version(pkg)
+                for pkg in ("xgboost", "pandas", "numpy", "scikit-learn", "joblib")
+            },
+        },
+    }
+    pointer = save_model_version(
+        settings.paths.model_storage_dir,
+        grain,
+        run_timestamp=run_stamp["run_timestamp"],
+        run_id=run_stamp["run_id"],
+        payload=payload,
+        metadata=metadata,
+    )
+    context.log.info(
+        "[%s] saved model version %s (%d targets) -> %s",
+        grain,
+        pointer["version"],
+        len(payload["targets"]),
+        settings.paths.model_storage_dir / grain,
+    )
+    return {"grain": grain, "saved": True, **pointer}
+
+
 @asset(group_name="sales_forecasting")
 def forecast_evaluation(
     context: AssetExecutionContext,
@@ -322,8 +453,8 @@ def forecast_evaluation(
 ) -> Output[dict[str, Any]]:
     """Run the forecast recipe once per configured grain.
 
-    Evaluates each grain in ``forecast_grains`` (temporal holdout + XGBoost
-    with early stopping + quantiles), collecting predictions, next-day
+    Evaluates each configured model (``model.models_to_train``) — temporal holdout + XGBoost
+    point estimate with early stopping), collecting predictions, next-day
     forecasts, metrics, and audit reports. Grains whose dense panel would
     exceed the row limit are skipped and recorded. Business-context features
     (orders, discounts, expiry urgency) are merged into each grain's panel.
@@ -347,44 +478,36 @@ def forecast_evaluation(
     )
     if settings.forecasting.quick_mode:
         context.log.warning(
-            "QUICK MODE ON: n_estimators=%d, no early stopping, no quantiles. "
-            "Sanity check only!",
+            "QUICK MODE ON: n_estimators=%d, no early stopping. " "Sanity check only!",
             settings.forecasting.quick_n_estimators,
         )
-    context.log.info(
-        "Forecast mode: %s (quantiles: %s)",
-        settings.forecasting.forecast_mode,
-        settings.forecasting.quantiles,
-    )
+    context.log.info("Model: point-estimate XGBoost (count:poisson)")
     scopes = _resolve_scopes(daily_sales)
     context.log.info("Evaluating %d grains: %s", len(scopes), [g for g, _ in scopes])
 
     all_predictions: list[pd.DataFrame] = []
     all_forecasts: list[pd.DataFrame] = []
     all_metrics: list[dict[str, Any]] = []
-    all_figures: list[tuple[str, Any]] = []
+    # (grain, file stem, figure); stems follow the figures/ naming convention:
+    # test_predictions_<grain>__<model>.html / feature_importance_<grain>__<model>.html
+    all_figures: list[tuple[str, str, Any]] = []
     all_audits: list[dict[str, Any]] = []
     skipped_levels: list[dict[str, str]] = []
 
+    saved_models: list[dict[str, Any]] = []
     for grain, dimensions in scopes:
         context.log.info("[%s] Grain start (dimensions: %s)", grain, dimensions)
-        level_sales = daily_sales
-        if grain == "pickup_point_product_concept":
-            recent_cutoff = daily_sales["date"].max() - pd.Timedelta(
-                days=CONCEPT_LOOKBACK_DAYS - 1
-            )
-            level_sales = daily_sales.loc[daily_sales["date"] >= recent_cutoff]
-
-        daily = level_sales.groupby(
-            ["date", *dimensions],
-            as_index=False,
-            observed=True,
-            dropna=False,
-        ).agg(units_sold=("units_sold", "sum"))
-
+        # Same preparation path the inference asset uses — one function, so
+        # training and serving can never drift apart.
         try:
-            panel = build_daily_panel(
-                daily, dimensions, max_rows=settings.forecasting.max_rows_panel
+            featured = prepare_grain_features(
+                daily_sales,
+                pp_features,
+                supply_features,
+                grain,
+                dimensions,
+                concept_lookback_days=CONCEPT_LOOKBACK_DAYS,
+                max_rows=settings.forecasting.max_rows_panel,
             )
         except PanelSizeLimitError as exc:
             context.log.warning(
@@ -396,18 +519,10 @@ def forecast_evaluation(
         context.log.info(
             "[%s] Daily panel: %d rows across %d series",
             grain,
-            len(panel),
-            len(panel.drop_duplicates(dimensions)),
+            len(featured),
+            len(featured.drop_duplicates(dimensions)),
         )
-        # Merge pickup-point-level business features (orders, discounts,
-        # expiry urgency, ...) into the panel on date + pickup_point.
-        if "pickup_point" in dimensions:
-            panel = panel.merge(pp_features, on=["date", "pickup_point"], how="left")
-        # Merge day-level supply features (from snapshots) on date.
-        if supply_features is not None:
-            panel = panel.merge(supply_features, on="date", how="left")
-        featured = add_time_features(panel, dimensions)
-        predictions, forecasts, metrics, audit_report = evaluate_grain(
+        predictions, forecasts, metrics, audit_report, final_report = evaluate_grain(
             featured,
             dimensions,
             grain,
@@ -419,9 +534,78 @@ def forecast_evaluation(
         all_forecasts.append(forecasts)
         all_metrics.extend(metrics)
         all_audits.append(audit_report)
-        all_figures.append(
-            (grain, build_test_predictions_figure(predictions, grain, dimensions))
+        # One figure per (grain, model): actual vs predicted only, per-series
+        # panels — see visualization.py. Baselines are excluded by default.
+        for model_label, fig in build_model_figures(predictions, grain, dimensions):
+            all_figures.append(
+                (grain, _figure_stem("test_predictions", grain, model_label), fig)
+            )
+        # One time-series figure PER INDIVIDUAL SERIES for the configured
+        # grains (e.g. every pickup point) — full per-series rows are already
+        # in test_predictions.parquet; these figures make each series visible.
+        if grain in settings.forecasting.per_series_figure_grains:
+            model_label = "xgboost" if "xgboost" in predictions.columns else None
+            if model_label is not None:
+                for key, grp in predictions.groupby(
+                    dimensions, observed=True, dropna=False
+                ):
+                    label = (
+                        key if isinstance(key, str) else " | ".join(str(k) for k in key)
+                    )
+                    safe = _figure_stem(str(label))[-120:]
+                    try:
+                        fig = build_test_predictions_figure(
+                            grp, grain, dimensions, model=model_label, max_panels=1
+                        )
+                    except Exception:
+                        context.log.warning(
+                            "[%s] per-series figure failed for %s; skipping",
+                            grain,
+                            label,
+                            exc_info=True,
+                        )
+                        continue
+                    all_figures.append(
+                        (
+                            grain,
+                            _figure_stem("test_predictions_series", grain, safe),
+                            fig,
+                        )
+                    )
+        saved_models.append(
+            _save_grain_model(
+                context, grain, dimensions, featured, metrics, final_report, run_stamp
+            )
         )
+        # Feature-importance (SHAP) charts of the FINAL all-data models, one
+        # per target. A plotting failure must not kill the run.
+        try:
+            for target, entry in final_report["final_models"].items():
+                model_label = "xgboost" if target == "point" else target
+                # Per-series grains yield one view (and figure) per series.
+                for series_suffix, sub_model, sub_x in iter_final_model_views(
+                    entry, featured, dimensions
+                ):
+                    label = (
+                        model_label
+                        if series_suffix is None
+                        else f"{model_label}::{series_suffix}"
+                    )
+                    fig = build_feature_importance_figure(
+                        sub_model,
+                        sub_x,
+                        grain,
+                        label,
+                        top_n=settings.forecasting.figures_top_features,
+                        sample_rows=settings.forecasting.figures_sample_rows,
+                    )
+                    all_figures.append(
+                        (grain, _figure_stem("feature_importance", grain, label), fig)
+                    )
+        except Exception:
+            context.log.warning(
+                "[%s] feature-importance figure failed; skipping", grain, exc_info=True
+            )
 
     if not all_predictions:
         raise RuntimeError("No forecast levels fit within the daily panel row limit.")
@@ -434,6 +618,7 @@ def forecast_evaluation(
         "audits": all_audits,
         "skipped_levels": skipped_levels,
         "scopes": scopes,
+        "saved_models": saved_models,
         "run_timestamp": run_stamp["run_timestamp"],
         "run_id": run_stamp["run_id"],
     }
@@ -449,7 +634,8 @@ def forecast_evaluation(
             "metric_rows": int(len(result["metrics"])),
             "audit_passed": audit_passed,
             "audit_total": len(all_audits),
-            "quantiles": settings.forecasting.quantiles,
+            "models_saved": sum(1 for m in saved_models if m.get("saved")),
+            "model_store": str(settings.paths.model_storage_dir),
             "run_timestamp": run_stamp["run_timestamp"],
             "run_id": run_stamp["run_id"],
         },
@@ -514,11 +700,11 @@ def forecast_run_outputs(
     figure_paths: list[str] = []
     figures_dir = output_dir / settings.forecasting.figures_dir
     figures_dir.mkdir(parents=True, exist_ok=True)
-    for grain, figure in figures:
-        figure_path = figures_dir / f"test_predictions_{grain}.html"
+    for grain, stem, figure in figures:
+        figure_path = figures_dir / f"{stem}.html"
         figure.write_html(figure_path, include_plotlyjs="cdn")
         figure_paths.append(str(figure_path))
-        context.log.info("[%s] Wrote figure %s", grain, figure_path)
+        context.log.info("[%s] wrote figure %s", grain, figure_path)
 
     # Descriptive snapshot summaries (side analysis, not model features).
     stamp = {"run_timestamp": run_timestamp, "run_id": run_id}
@@ -553,7 +739,6 @@ def forecast_run_outputs(
         ),
         "test_prediction_figures": figure_paths,
         "output_dir": str(output_dir),
-        "quantiles": settings.forecasting.quantiles,
         "audit": {
             "all_passed": all(a["passed"] for a in audits),
             "per_grain": audits,
@@ -571,7 +756,6 @@ def forecast_run_outputs(
             "skipped_levels": len(skipped_levels),
             "figures_written": len(figure_paths),
             "audit_all_passed": audit["audit"]["all_passed"],
-            "quantiles": settings.forecasting.quantiles,
             "run_timestamp": run_timestamp,
             "run_id": run_id,
         },
@@ -580,16 +764,23 @@ def forecast_run_outputs(
 
 def _resolve_scopes(
     daily_sales: pd.DataFrame,
+    labels: list[str] | None = None,
 ) -> list[tuple[str, list[str]]]:
     """List the granularities to forecast as (label, dimensions).
 
-    Exactly the grains listed in ``forecasting.forecast_grains`` that are
-    available after the reference join run — nothing is forced: setting
-    ``forecast_grains = ["pickup_point_product_concept"]`` evaluates ONLY
-    that grain. If the config matches nothing available, all available
-    grains run (with a warning) so a misconfigured list never yields an
-    empty run.
+    Exactly the requested models that are available after the reference
+    join run — nothing is forced: setting ``models_to_train =
+    ["pickup_point_product_concept"]`` evaluates ONLY that model. The
+    requested models default to ``model.models_to_train`` read from the
+    settings object AT CALL TIME (so notebook overrides of
+    ``settings.model.models_to_train`` take effect); pass ``labels`` to
+    select explicitly (the HPO asset passes ``hyperparameter_search.grains``).
+    If the requested list matches nothing available, all available models
+    run (with a warning) so a misconfigured list never yields an empty run.
     """
+    models_to_train = (
+        list(settings.model.models_to_train) if labels is None else list(labels)
+    )
     candidates: list[tuple[str, list[str]]] = [("pickup_point", ["pickup_point"])]
     if "main_category" in daily_sales.columns:
         candidates.append(
@@ -598,6 +789,9 @@ def _resolve_scopes(
         # Taxonomy-only grain: units per main category per day across ALL
         # pickup points (no pickup_point dimension, so no pp features merged).
         candidates.append(("main_category", ["main_category"]))
+        # Same main_category series, but ONE model per category instead of a
+        # single pooled model (see model.PER_SERIES_GRAINS).
+        candidates.append(("main_category_per_series", ["main_category"]))
     if "product_concept" in daily_sales.columns:
         candidates.append(
             ("pickup_point_product_concept", ["pickup_point", "product_concept"])
@@ -608,23 +802,23 @@ def _resolve_scopes(
         candidates.append(("product_concept", ["product_concept"]))
 
     available_labels = [label for label, _ in candidates]
-    for label in FORECAST_GRAINS:
+    for label in models_to_train:
         if label not in available_labels:
             logger.warning(
-                "Grain %s is in forecast_grains but its columns are unavailable; "
+                "Model %s is in models_to_train but its columns are unavailable; "
                 "skipped this run.",
                 label,
             )
-    deselected = [label for label, _ in candidates if label not in FORECAST_GRAINS]
+    deselected = [label for label, _ in candidates if label not in models_to_train]
     if deselected:
-        logger.info("Deselected by forecast_grains config: %s", deselected)
+        logger.info("Deselected by models_to_train config: %s", deselected)
 
-    scopes = [c for c in candidates if c[0] in FORECAST_GRAINS]
+    scopes = [c for c in candidates if c[0] in models_to_train]
     if not scopes:
         logger.warning(
-            "None of forecast_grains=%s matched the available grains %s; "
+            "None of models_to_train=%s matched the available grains %s; "
             "falling back to all available grains.",
-            FORECAST_GRAINS,
+            models_to_train,
             available_labels,
         )
         scopes = candidates
@@ -640,7 +834,7 @@ def forecast_hyperparameter_search(
     """Run the overnight hyperparameter search over XGBoost parameters.
 
     Controlled entirely by ``[hyperparameter_search]`` in config.toml. For
-    each configured (grain, mode, quantile) the search builds the panel,
+    each configured grain (model name) the search builds the panel,
     creates expanding-window temporal folds, and evaluates every parameter
     combination (grid or random) with early stopping. Results are saved as
     ``hyperparameter_search_results.csv`` and best params as
@@ -680,14 +874,10 @@ def forecast_hyperparameter_search(
         n_eval_combos = n_combos
     else:
         n_eval_combos = min(hps.n_trials, n_combos)
-    n_targets = 0
-    if "point" in hps.modes:
-        n_targets += 1
-    if "quantile" in hps.modes:
-        n_targets += len(hps.quantile_levels)
+    n_targets = 1  # point-estimate model only (no quantile regressors)
     est_fits = n_eval_combos * n_targets * len(hps.grains) * hps.cv_splits
     context.log.info(
-        "HPO start: %s search (%d of %d combos), scoring=%s, %d folds, grains=%s, modes=%s, quantiles=%s | "
+        "HPO start: %s search (%d of %d combos), scoring=%s, %d folds, grains=%s | "
         "estimated model fits = %d combos x %d targets x %d grains x %d folds = %d",
         hps.search_type,
         n_eval_combos,
@@ -695,8 +885,6 @@ def forecast_hyperparameter_search(
         hps.scoring,
         hps.cv_splits,
         hps.grains,
-        hps.modes,
-        hps.quantile_levels,
         n_eval_combos,
         n_targets,
         len(hps.grains),
@@ -710,14 +898,9 @@ def forecast_hyperparameter_search(
             est_fits,
         )
 
-    # Resolve scopes for the configured grains.
-    all_scopes = _resolve_scopes(daily_sales)
-    scopes = [(g, d) for g, d in all_scopes if g in hps.grains]
-    if not scopes:
-        scopes = all_scopes
-        context.log.warning(
-            "No configured grains matched; using all: %s", [g for g, _ in scopes]
-        )
+    # Resolve scopes for the configured HPO grains (hyperparameter_search.grains,
+    # independent of model.models_to_train — validated to be available models).
+    scopes = _resolve_scopes(daily_sales, labels=list(hps.grains))
 
     # Run-level output dir (runs/<run_folder>/) holds the whole-run artifacts:
     # _run_info.json, progress_overall.json and the final cross-grain
@@ -764,7 +947,7 @@ def forecast_hyperparameter_search(
                 resume_rows.update(load_resume_rows(tj.parent))
             context.log.info(
                 "Resume enabled: %d completed trials loaded from %d trials.jsonl "
-                "matching %s — matching (grain, mode, quantile, params, quick_mode) "
+                "matching %s — matching (grain, mode, params, quick_mode) "
                 "trials will be reused, not refitted",
                 len(resume_rows),
                 len(jsonl_files),
@@ -883,8 +1066,6 @@ def forecast_hyperparameter_search(
             "cv_splits": hps.cv_splits,
             "holdout_days": hps.holdout_days,
             "grains": hps.grains,
-            "modes": hps.modes,
-            "quantile_levels": hps.quantile_levels,
             "early_stopping_rounds": hps.early_stopping_rounds,
             "max_n_estimators": hps.max_n_estimators,
             "params_grid": hps.params,
@@ -911,8 +1092,6 @@ def forecast_hyperparameter_search(
                     "scoring": hps.scoring,
                     "cv_splits": hps.cv_splits,
                     "grains": hps.grains,
-                    "modes": hps.modes,
-                    "quantile_levels": hps.quantile_levels,
                     "n_trials": int(len(all_trials)),
                     "duration_seconds": round(time.perf_counter() - t0, 1),
                     "best_params": all_best,
