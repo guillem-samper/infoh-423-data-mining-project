@@ -11,6 +11,7 @@ from dagster import build_asset_context
 
 from dagster_data_mining.defs.sales_forecasting import outlook_dashboard as od
 from dagster_data_mining.load_config import settings
+from project_app import demand_outlook_view as view
 
 
 def _pp_predictions() -> pd.DataFrame:
@@ -75,6 +76,19 @@ class ExtractionTests(unittest.TestCase):
 
 
 class BuilderTests(unittest.TestCase):
+    def test_timeline_has_spaced_markers_and_no_cell_text(self):
+        figure = view.timeline_figure(_clf_predictions(), "main_category", ["Low", "Medium", "High"])
+        self.assertEqual(len(figure.data), 3)
+        self.assertTrue(all(trace.mode == "markers" for trace in figure.data))
+        self.assertGreaterEqual(figure.layout.height, 250)
+        self.assertEqual(figure.layout.xaxis.side, "bottom")
+
+    def test_next_day_table_includes_every_probability_and_category(self):
+        table = view.next_day_table(_clf_predictions(), "main_category", ["Low", "Medium", "High"])
+        self.assertEqual(list(table["main_category"]), ["Cat1", "Cat2"])
+        self.assertEqual(list(table.columns[-3:]), ["p_Low", "p_Medium", "p_High"])
+        self.assertEqual(table.iloc[0]["p_High"], 0.7)
+
     def test_allocation_table_splits_forecast_by_share(self):
         pp = od.extract_pp_forecasts({"models": {"pickup_point": {"predictions": _pp_predictions()}}})
         mix = od.recent_pp_category_mix(_daily_sales(), window_days=28)
@@ -121,6 +135,8 @@ class AssetTests(unittest.TestCase):
         infer_clf = {"grains": {"main_category": {
             "global": {"predictions": _clf_predictions("global")},
             "per_series": {"predictions": _clf_predictions("per_series")},
+        }, "pickup_point": {
+            "global": {"predictions": _clf_predictions("global").rename(columns={"main_category": "pickup_point"})},
         }}}
         prep = {"daily_sales": _daily_sales()}
 
@@ -134,6 +150,27 @@ class AssetTests(unittest.TestCase):
                 out = od.demand_outlook_dashboard(
                     context, infer_forecast, infer_clf, prep
                 ).value
+                snapshot, frames = view.load_snapshot(base / "ws3")
+                pd.testing.assert_frame_equal(frames["categories"], _clf_predictions("global"))
+                expected_points = _clf_predictions("global").rename(columns={"main_category": "pickup_point"})
+                expected_points["pickup_point"] = expected_points["pickup_point"].map(od._pp_label)
+                pd.testing.assert_frame_equal(frames["pickup_points"], expected_points)
+                pd.testing.assert_frame_equal(frames["regression"], _pp_predictions()[["date", "pickup_point", "forecast_xgboost"]])
+                pd.testing.assert_frame_equal(frames["mix"], od.recent_pp_category_mix(_daily_sales()).reset_index(drop=True))
+                self.assertEqual(set(frames), {"categories", "pickup_points", "mix", "regression"})
+                self.assertEqual(snapshot["category_variant"], "global")
+                self.assertEqual(snapshot["pickup_point_variant"], "global")
+                from streamlit.testing.v1 import AppTest
+                page = Path(__file__).resolve().parents[2] / "src" / "project_app" / "pages" / "3_Daily_Sales_Forecasting.py"
+                app = AppTest.from_file(str(page)).run(timeout=30)
+                self.assertFalse(app.exception)
+                self.assertEqual(app.dataframe[0].value.iloc[0]["p_High"], 70.0)
+                self.assertEqual(app.multiselect[0].value, ["Cat1", "Cat2"])
+                app.multiselect[0].set_value(["Cat1"]).run(timeout=30)
+                self.assertFalse(app.exception)
+                self.assertEqual(app.multiselect[0].value, ["Cat1"])
+                app.button[0].click().run(timeout=30)
+                self.assertEqual(app.multiselect[0].value, ["Cat1", "Cat2"])
             stable = base / "ws3" / "demand_outlook_dashboard.html"
             pointer = base / "ws3" / "demand_outlook_dashboard_latest.json"
             self.assertTrue(stable.exists())
@@ -145,6 +182,13 @@ class AssetTests(unittest.TestCase):
             self.assertEqual(summary["horizon_days"], 3)
             self.assertIn("Forecast units next day", summary["kpis"])
             self.assertEqual(out["period"], "2026-09-01 to 2026-09-03")
+
+    def test_legacy_pointer_is_not_treated_as_a_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pointer = Path(tmp) / "demand_outlook_dashboard_latest.json"
+            pointer.write_text('{}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "predates snapshots"):
+                view.load_snapshot(Path(tmp))
 
 
 if __name__ == "__main__":

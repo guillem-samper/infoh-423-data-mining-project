@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pandas as pd
 import yaml
-from dagster import AssetExecutionContext, AssetSelection, Config, Definitions, Output, asset, define_asset_job, definitions, job, mem_io_manager, op
+from dagster import AssetExecutionContext, AssetIn, AssetSelection, Config, Definitions, Output, asset, define_asset_job, definitions, job, mem_io_manager, op
 
 from dagster_data_mining.load_config import settings
 from .run_rule_mining import load_configuration, run_mining, run_rule_evaluation, save_outputs
@@ -63,7 +63,7 @@ def create_run_path(root: Path) -> Path:
 # -------------------------------------------------------------------------------------- Mining and evaluation
 
 
-@asset(group_name="product_associations")
+@asset(group_name="product_associations", ins={"clean_customers": AssetIn(key="prep_customers")})
 def mine_associations(context: AssetExecutionContext, config: MiningConfig, clean_customers: dict[str, Any], raw_product_reference: pd.DataFrame, raw_product_snapshots: pd.DataFrame) -> Output[dict]:
     """Mine frozen rules from shared inputs when manually materialized.
 
@@ -86,7 +86,7 @@ def mine_associations(context: AssetExecutionContext, config: MiningConfig, clea
     return Output({"path": str(output), "manifest": manifest}, metadata={"artifact_path": str(output), "counts": str(manifest["output_rows"])})
 
 
-@asset(name="association_rule_evaluation", group_name="product_associations")
+@asset(name="association_rule_evaluation", group_name="product_associations", ins={"clean_customers": AssetIn(key="prep_customers")})
 def evaluate_rules(
     context: AssetExecutionContext,
     mine_associations: dict,
@@ -121,7 +121,7 @@ def evaluate_rules(
     )
 
 
-@asset(name="association_recommender_evaluation", group_name="product_associations")
+@asset(name="association_recommender_evaluation", group_name="product_associations", ins={"clean_customers": AssetIn(key="prep_customers")})
 def evaluate_recommender(
     context: AssetExecutionContext,
     mine_associations: dict,

@@ -11,7 +11,7 @@ import sys
 
 import pandas as pd
 import yaml
-from dagster import Definitions, asset, materialize, mem_io_manager
+from dagster import AssetKey, Definitions, asset, materialize, mem_io_manager
 
 from dagster_data_mining.defs.product_associations.run_rule_mining import load_configuration, run_mining, run_rule_evaluation
 from dagster_data_mining.defs.product_associations.pipeline import generate_temporary_recommendations
@@ -84,7 +84,7 @@ def test_mining_and_evaluation_are_separate(tmp_path, monkeypatch):
     config_path = tmp_path / "mining.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
-    @asset(name="clean_customers")
+    @asset(name="prep_customers")
     def provide_customers() -> dict:
         """Return the synthetic cleaned orders in the production dict shape."""
         return {"data": orders, "issues": {}}
@@ -122,6 +122,8 @@ def test_evaluation_assets_depend_on_mining_and_shared_inputs():
     }
     assert set(pipeline.evaluate_rules.keys_by_input_name) == expected_inputs
     assert set(pipeline.evaluate_recommender.keys_by_input_name) == expected_inputs
+    for association_asset in (pipeline.mine_associations, pipeline.evaluate_rules, pipeline.evaluate_recommender):
+        assert association_asset.keys_by_input_name["clean_customers"] == AssetKey("prep_customers")
 
 
 def test_dagster_definitions_without_popularity_schedule():

@@ -82,6 +82,12 @@ the output directory.
 
 ## Combined forecast dashboard (workstream 3)
 
+A demand outlook is available in the project app's **Daily Sales Forecasting**
+page. Materializing `demand_outlook_dashboard` writes the HTML report and a
+matching snapshot; the Streamlit page reads that snapshot rather than mixing
+independent latest inference outputs. See
+[Daily Sales Forecasting](documentation/4.daily_sales_forecasting.md) for details.
+
 A read-only Streamlit dashboard combining both workstream-3 streams — pickup-point
 units-sold regression and main-category demand classification — from the latest
 Dagster run and served inference outputs:
