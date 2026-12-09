@@ -201,16 +201,30 @@ class AssetTests(unittest.TestCase):
                 app = AppTest.from_file(str(page)).run(timeout=30)
                 self.assertFalse(app.exception)
                 self.assertTrue(any("Simulated locations" in warning.value for warning in app.warning))
-                self.assertEqual(app.dataframe[0].value.iloc[0]["p_High"], 70.0)
-                app.selectbox[0].set_value(pd.Timestamp("2026-09-02")).run(timeout=30)
+                # Next-day table is an HTML table with the class as a colored capital word and progress bars.
+                table_md = next(md.value for md in app.markdown if "Predicted class" in md.value)
+                self.assertIn("70%", table_md)
+                self.assertIn(">HIGH<", table_md.upper())
+                self.assertIn("border-radius:4px", table_md)  # progress bars are back
+                legend_md = next(md.value for md in app.markdown if "font-weight:700" in md.value and "Predicted class" not in md.value)
+                for name in ("LOW", "NORMAL", "HIGH", "VERY HIGH"):
+                    self.assertIn(name, legend_md.upper())
+                self.assertNotIn("(", legend_md)  # color hints stripped from class names
+                map_date = next(sb for sb in app.selectbox if sb.label == "Forecast date")
+                self.assertIn("Confidence (top1", next(md.value for md in app.markdown if "Predicted class" in md.value))
+                self.assertTrue(any("Needs attention next day" in md.value for md in app.markdown))
+                map_date.set_value(pd.Timestamp("2026-09-02")).run(timeout=30)
                 self.assertFalse(app.exception)
-                self.assertEqual(pd.Timestamp(app.selectbox[0].value), pd.Timestamp("2026-09-02"))
-                self.assertEqual(app.multiselect[0].value, ["Cat1", "Cat2"])
-                app.multiselect[0].set_value(["Cat1"]).run(timeout=30)
+                map_date = next(sb for sb in app.selectbox if sb.label == "Forecast date")
+                self.assertEqual(pd.Timestamp(map_date.value), pd.Timestamp("2026-09-02"))
+                self.assertEqual(len(app.checkbox), 4)
+                self.assertTrue(all(cb.value for cb in app.checkbox))
+                app.checkbox[0].set_value(False).run(timeout=30)
                 self.assertFalse(app.exception)
-                self.assertEqual(app.multiselect[0].value, ["Cat1"])
+                self.assertFalse(app.checkbox[0].value)
+                self.assertTrue(app.checkbox[1].value)
                 app.button[0].click().run(timeout=30)
-                self.assertEqual(app.multiselect[0].value, ["Cat1", "Cat2"])
+                self.assertTrue(all(cb.value for cb in app.checkbox))
             stable = base / "ws3" / "demand_outlook_dashboard.html"
             pointer = base / "ws3" / "demand_outlook_dashboard_latest.json"
             self.assertTrue(stable.exists())
