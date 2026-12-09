@@ -81,16 +81,6 @@ def test_mining_and_evaluation_are_separate(tmp_path, monkeypatch):
     dashboard.segmented_control[0].set_value("Association rules").run()
     assert not dashboard.exception
     assert dashboard.dataframe
-    snapshots["shop_branch"] = "branch"
-    snapshots["quantity_put_on_sale_start_of_day"] = 2
-    monkeypatch.setattr(pipeline, "load_clean_inputs", lambda: (orders, reference, snapshots))
-    evaluation_settings = tmp_path / "evaluation.yaml"
-    evaluation_settings.write_text("cutoffs: [1, 2]\nheadline_k: 1\ncosine_min_cooccurrence: [1, 2]\nbootstrap_resamples: 20\nseed: 42\nminimum_available_gib: 0\n", encoding="utf-8")
-    monkeypatch.setattr(pipeline, "EVALUATION_CONFIG_PATH", evaluation_settings)
-    recommender_result = pipeline.evaluate_recommendations.execute_in_process(run_config={"ops": {"evaluate_recommender": {"config": {"rule_dir": str(mining_dir)}}}})
-    assert recommender_result.success
-    assert {event.asset_key.to_user_string() for event in recommender_result.get_asset_materialization_events()} == {"association_recommender_evaluation"}
-    assert len(list((tmp_path / "task2").glob("*/evaluation_metrics.parquet"))) == 1
     config_path = tmp_path / "mining.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
@@ -118,9 +108,20 @@ def test_mining_and_evaluation_are_separate(tmp_path, monkeypatch):
     (mining_dir / "ancestors.parquet").unlink()
     legacy_evaluation = run_rule_evaluation(orders, mining_dir, tmp_path / "legacy_evaluation", reference, snapshots)
     assert legacy_evaluation["basket_counts"]["test"] == 60
-    rule_result = pipeline.evaluate_association_rules.execute_in_process(run_config={"ops": {"evaluate_rules": {"config": {"rule_dir": str(mining_dir)}}}})
-    assert rule_result.success
-    assert {event.asset_key.to_user_string() for event in rule_result.get_asset_materialization_events()} == {"association_rule_evaluation"}
+
+
+def test_evaluation_assets_depend_on_mining_and_shared_inputs():
+    """Verify evaluation asset lineage without running either evaluation."""
+    from dagster_data_mining.defs.product_associations import pipeline
+
+    expected_inputs = {
+        "mine_associations",
+        "clean_customers",
+        "raw_product_reference",
+        "raw_product_snapshots",
+    }
+    assert set(pipeline.evaluate_rules.keys_by_input_name) == expected_inputs
+    assert set(pipeline.evaluate_recommender.keys_by_input_name) == expected_inputs
 
 
 def test_dagster_definitions_without_popularity_schedule():

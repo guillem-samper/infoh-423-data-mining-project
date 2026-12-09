@@ -12,10 +12,10 @@ from uuid import uuid4
 
 import pandas as pd
 import yaml
-from dagster import AssetExecutionContext, AssetMaterialization, AssetSelection, AssetSpec, Config, Definitions, Output, asset, define_asset_job, definitions, job, mem_io_manager, op
+from dagster import AssetExecutionContext, AssetSelection, Config, Definitions, Output, asset, define_asset_job, definitions, job, mem_io_manager, op
 
 from dagster_data_mining.load_config import settings
-from .run_rule_mining import load_clean_inputs, load_configuration, run_mining, run_rule_evaluation, save_outputs
+from .run_rule_mining import load_configuration, run_mining, run_rule_evaluation, save_outputs
 from .run_recommender import load_run, prepare_inputs
 from .service import generate_recommendations, load_catalogue
 from .rule_mining import build_basket_tables
@@ -33,12 +33,6 @@ class MiningConfig(Config):
     """Settings for a manually requested mining run."""
 
     config_path: str = str(CONFIG_PATH)
-
-
-class RuleRunConfig(Config):
-    """Identify the frozen rule run selected for evaluation."""
-
-    rule_dir: str
 
 
 class RecommendationConfig(Config):
@@ -92,63 +86,68 @@ def mine_associations(context: AssetExecutionContext, config: MiningConfig, clea
     return Output({"path": str(output), "manifest": manifest}, metadata={"artifact_path": str(output), "counts": str(manifest["output_rows"])})
 
 
-@op
-def evaluate_rules(context, config: RuleRunConfig) -> None:
-    """Evaluate frozen rules independently from mining.
+@asset(name="association_rule_evaluation", group_name="product_associations")
+def evaluate_rules(
+    context: AssetExecutionContext,
+    mine_associations: dict,
+    clean_customers: dict[str, Any],
+    raw_product_reference: pd.DataFrame,
+    raw_product_snapshots: pd.DataFrame,
+) -> Output[dict]:
+    """Evaluate the latest mined rules against shared order and product inputs.
 
     Args:
         context: Dagster operation context.
-        config: Selected rule directory.
+        mine_associations: Output of the latest Dagster mining materialization.
+        clean_customers: Shared cleaned customer orders.
+        raw_product_reference: Raw taxonomy reference.
+        raw_product_snapshots: Raw historical snapshots.
 
     Process:
         Load shared inputs and save a separate versioned evaluation.
 
     Returns:
-        None; the artifact location is recorded in the run log.
+        Evaluation artifact location and manifest for Dagster lineage.
     """
-    rule_dir = Path(config.rule_dir)
+    rule_dir = Path(mine_associations["path"])
     load_run(rule_dir)
-    orders, reference, snapshots = load_clean_inputs()
+    orders = clean_customers["data"]
     output = create_run_path(ROOT / "rule_evaluations")
-    manifest = run_rule_evaluation(orders, rule_dir, output, reference=reference, snapshots=snapshots)
-    context.log_event(AssetMaterialization(asset_key="association_rule_evaluation", metadata={"path": str(output), "rule_run": str(rule_dir.resolve()), "counts": str(manifest["output_rows"])}))
+    manifest = run_rule_evaluation(orders, rule_dir, output, reference=raw_product_reference, snapshots=raw_product_snapshots)
     context.log.info("Rule evaluation saved to %s", output)
+    return Output(
+        {"path": str(output), "manifest": manifest},
+        metadata={"path": str(output), "rule_run": str(rule_dir.resolve()), "counts": str(manifest["output_rows"])},
+    )
 
 
-@job
-def evaluate_association_rules():
-    """Define the manually launched rule-evaluation job.
-
-    Args:
-        None.
-
-    Process:
-        Register the rule-evaluation operation in the job graph.
-
-    Returns:
-        None; Dagster builds the job from the graph.
-    """
-    evaluate_rules()
-
-
-@op
-def evaluate_recommender(context, config: RuleRunConfig) -> None:
-    """Tune and evaluate a selected frozen recommender run.
+@asset(name="association_recommender_evaluation", group_name="product_associations")
+def evaluate_recommender(
+    context: AssetExecutionContext,
+    mine_associations: dict,
+    clean_customers: dict[str, Any],
+    raw_product_reference: pd.DataFrame,
+    raw_product_snapshots: pd.DataFrame,
+) -> Output[dict]:
+    """Tune and evaluate recommendations for the latest Dagster mining run.
 
     Args:
         context: Dagster operation context.
-        config: Selected rule directory.
+        mine_associations: Output of the latest Dagster mining materialization.
+        clean_customers: Shared cleaned customer orders.
+        raw_product_reference: Raw taxonomy reference.
+        raw_product_snapshots: Raw historical snapshots.
 
     Process:
         Reconstruct training inputs, check the basket count, and evaluate
         validation and test queries using the saved rules.
 
     Returns:
-        None; versioned evaluation artifacts are written to disk.
+        Evaluation artifact location and details for Dagster lineage.
     """
-    rule_dir = Path(config.rule_dir)
+    rule_dir = Path(mine_associations["path"])
     manifest = load_run(rule_dir)
-    orders, reference, snapshots = load_clean_inputs()
+    orders = clean_customers["data"]
     windows = manifest["configuration"]["windows"]
     if all((rule_dir / f"{name}.parquet").is_file() for name in ("catalogue", "taxonomy", "ancestors")):
         catalogue = pd.read_parquet(rule_dir / "catalogue.parquet")
@@ -157,34 +156,21 @@ def evaluate_recommender(context, config: RuleRunConfig) -> None:
         training = orders.loc[orders["order_date"].between(pd.Timestamp(windows["final_start"]), pd.Timestamp(windows["final_end"]))]
         items, _ = build_basket_tables(training, taxonomy)
     else:
-        catalogue, taxonomy, ancestors, items = prepare_inputs(orders, reference, snapshots, windows["final_start"], windows["final_end"])
+        catalogue, taxonomy, ancestors, items = prepare_inputs(orders, raw_product_reference, raw_product_snapshots, windows["final_start"], windows["final_end"])
     expected = manifest.get("basket_counts", {}).get("final_training")
     if expected is not None and items["order_id"].nunique() != expected:
         raise ValueError("Training basket count differs from the selected rule run")
     with EVALUATION_CONFIG_PATH.open(encoding="utf-8") as source:
         evaluation_settings = yaml.safe_load(source)
-    tables, details = evaluate_pipeline(orders, reference, snapshots, rule_dir, manifest, catalogue, taxonomy, ancestors, items, evaluation_settings)
+    tables, details = evaluate_pipeline(orders, raw_product_reference, raw_product_snapshots, rule_dir, manifest, catalogue, taxonomy, ancestors, items, evaluation_settings)
     details.update({"task1_run": str(rule_dir.resolve()), "created_utc": datetime.now(timezone.utc).isoformat(), "output_rows": {name: len(table) for name, table in tables.items()}})
     output = create_run_path(ROOT / "task2")
     save_outputs(output, tables, details)
-    context.log_event(AssetMaterialization(asset_key="association_recommender_evaluation", metadata={"path": str(output), "rule_run": str(rule_dir.resolve()), "counts": str(details["output_rows"])}))
     context.log.info("Recommender evaluation saved to %s", output)
-
-
-@job
-def evaluate_recommendations():
-    """Define the manually launched recommender-evaluation job.
-
-    Args:
-        None.
-
-    Process:
-        Register the recommender-evaluation operation in the job graph.
-
-    Returns:
-        None; Dagster builds the job from the graph.
-    """
-    evaluate_recommender()
+    return Output(
+        {"path": str(output), "details": details},
+        metadata={"path": str(output), "rule_run": str(rule_dir.resolve()), "counts": str(details["output_rows"])},
+    )
 
 
 # -------------------------------------------------------------------------------------- Popularity and recommendations
@@ -232,6 +218,12 @@ def generate_temporary_recommendations():
 
 
 mining_job = define_asset_job("mine_product_associations", selection=AssetSelection.assets(mine_associations))
+evaluate_association_rules = define_asset_job(
+    "evaluate_association_rules", selection=AssetSelection.assets(evaluate_rules)
+)
+evaluate_recommendations = define_asset_job(
+    "evaluate_recommendations", selection=AssetSelection.assets(evaluate_recommender)
+)
 
 
 @definitions
@@ -247,5 +239,7 @@ def build_definitions() -> Definitions:
     Returns:
         Definitions for the product-associations workstream.
     """
-    artifacts = [AssetSpec("association_rule_evaluation", group_name="product_associations"), AssetSpec("association_recommender_evaluation", group_name="product_associations")]
-    return Definitions(assets=[mine_associations, *artifacts], jobs=[mining_job, evaluate_association_rules, evaluate_recommendations, generate_temporary_recommendations])
+    return Definitions(
+        assets=[mine_associations, evaluate_rules, evaluate_recommender],
+        jobs=[mining_job, evaluate_association_rules, evaluate_recommendations, generate_temporary_recommendations],
+    )

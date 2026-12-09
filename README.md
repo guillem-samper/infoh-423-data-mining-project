@@ -44,15 +44,20 @@ Install the required dependencies:
 pip install -e ".[forecasting]" dagster-dg-cli dagster-webserver
 ```
 
-### Running Dagster
+### Running the project UI
 
-Start the Dagster UI web server:
+Start Dagster and the project-wide Streamlit app together:
 
 ```bash
-dg dev
+python -m project_app.run_app
 ```
 
-Open http://localhost:3000 in your browser to see the project.
+Dagster is available at http://localhost:3000 and Streamlit at
+http://localhost:8501. The Streamlit sidebar contains separate pages for
+product associations, the data-quality report, and daily sales forecasting.
+Add a workstream page as a new Python file under `src/project_app/pages/`;
+Streamlit discovers pages in that directory automatically. Dagster remains
+the orchestrator for data assets and jobs.
 
 To run the sales-forecasting flow, materialize one of its result assets:
 `next_day_forecasts`, `forecast_metrics`, or `forecast_test_predictions`.

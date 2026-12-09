@@ -2,35 +2,22 @@
 
 ## Task 3: Dagster and dashboard
 
-Install the project with its development and forecasting dependencies, then run Dagster and the dashboard in separate terminals from the project root:
+Install the project with its development and forecasting dependencies, then start Dagster and the central project UI from the project root:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[forecasting]" dagster-dg-cli dagster-webserver
-.\.venv\Scripts\dg.exe dev
+.\.venv\Scripts\python.exe -m project_app.run_app
 ```
 
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run src\dagster_data_mining\defs\product_associations\dashboard.py
-```
-
-After changing the dashboard's imported Python modules, restart the Streamlit server so it loads the new module definitions. A running server can otherwise retain an older module and report an import error even when the symbol exists on disk.
+The launcher starts Dagster at http://localhost:3000 and the project-wide Streamlit app at http://localhost:8501. Select **Data mining** in the Streamlit sidebar for this feature. Press Ctrl+C, or close either service, to stop both. After changing a page or its imported modules, stop and rerun the launcher so Streamlit loads the updated definitions.
 
 In Dagster, materialize the shared `raw_customers`, `raw_product_reference`, `raw_product_snapshots`, and `clean_customers` assets first, then manually materialize `mine_associations` or launch `mine_product_associations`. The mining configuration defaults to [the production configuration](../../src/dagster_data_mining/defs/product_associations/config.yaml); override `config_path` in the asset configuration for another YAML file. There is no automatic mining schedule. The asset saves a new complete, versioned directory under `data/processed/products_bought_together` and records its path and counts in Dagster. Set `DAGSTER_HOME` to an existing persistent directory before starting Dagster if run history and the default asset IO manager's data should survive restarts; otherwise `dg dev` uses temporary storage and the upstream assets must be materialized again after restarting.
 
-To run evaluations, launch `evaluate_association_rules` or `evaluate_recommendations` in Dagster with the selected mining directory:
-
-```yaml
-ops:
-	evaluate_rules: # use evaluate_recommender for the recommender job
-		config:
-			rule_dir: 'C:/path/to/data/processed/products_bought_together/<run>'
-```
-
-Rule evaluation saves under `rule_evaluations/`; recommender evaluation saves under `task2/`. Each job logs an asset materialization with the output path and selected rule run; these independently selected artifacts do not imply a dependency on the most recent mining materialization. Recommender evaluation settings are in [the production evaluation configuration](../../src/dagster_data_mining/defs/product_associations/recommender_config.yaml). Evaluation is manual and never changes frozen training rules. The 2026 test period was previously examined and is not an untouched holdout. Full-data mining and evaluation can exhaust memory, especially with the default 1,000 bootstrap samples.
+To run evaluations, launch `evaluate_association_rules` or `evaluate_recommendations` in Dagster after materializing the shared inputs and `mine_associations`. Both evaluations consume the latest `mine_associations` materialization, `clean_customers`, `raw_product_reference`, and `raw_product_snapshots` as explicit asset inputs; no `rule_dir` configuration is needed. Rule evaluation saves under `rule_evaluations/`, and recommender evaluation saves under `task2/`. Recommender evaluation settings are in [the production evaluation configuration](../../src/dagster_data_mining/defs/product_associations/recommender_config.yaml). Evaluation is manual and never changes frozen training rules. The 2026 test period was previously examined and is not an untouched holdout. Full-data mining and evaluation can exhaust memory, especially with the default 1,000 bootstrap samples.
 
 Popularity is counted once during mining and saved in the selected run's training catalogue. There is no daily popularity refresh. Current stock and stock-dependent backfill remain disabled.
 
-In the dashboard, choose a completed mining run, then browse the main rule measures or build a basket of up to ten products and concepts by name or EAN. Choose the recommendation intent, method and output type before generating a view. Only the requested view is computed in a separate process, and the first ten results are displayed. Searching again, changing the basket or settings, or navigating away cancels the active process and clears its result. A 90-second watchdog terminates abandoned workers and removes temporary files. Dashboard requests do not appear in Dagster run history. The independent Dagster recommendation job still generates all six lists in memory.
+In the dashboard, choose a completed mining run, then browse the main rule measures or build a basket of up to ten products and concepts by name or EAN. Choose the recommendation intent, method and output type before generating a view. Only the requested view is computed in a separate process, and the first ten results are displayed. Searching again, changing the basket or settings, or navigating away cancels the active process and clears its result. A 90-second watchdog terminates abandoned workers and removes temporary files. Dashboard requests do not appear in Dagster run history; Dagster orchestrates the mining and evaluation workflows, while the launcher manages the separate Streamlit web process. The independent Dagster recommendation job still generates all six lists in memory.
 
 Older runs without a saved catalogue reconstruct it from current raw inputs. Only the recorded training basket count can be checked; matching input contents and the static reference's historical provenance cannot be verified. New runs save the training catalogue and taxonomy; their input contents are not fingerprinted either. Direct product-to-own-concept rules in legacy runs are removed when displayed or recommended without modifying their files. Old evaluations reflect the previous policy.
 
