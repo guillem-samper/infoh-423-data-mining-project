@@ -94,7 +94,7 @@ def test_mining_and_evaluation_are_separate(tmp_path, monkeypatch):
     config_path = tmp_path / "mining.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
-    @asset(name="clean_customers")
+    @asset(name="prep_customers")
     def provide_customers() -> dict:
         """Return the synthetic cleaned orders in the production dict shape."""
         return {"data": orders, "issues": {}}
