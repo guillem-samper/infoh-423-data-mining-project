@@ -4,9 +4,10 @@ Assembles one self-contained HTML report in a green/grey Happy Hours Market
 look: header KPIs, auto-generated key findings, cleaning impact, raw and
 cleaned quality profiles, validation results and daily-availability
 visualizations. It writes
-it to a per-run timestamped folder under ``data_quality_output_dir/runs/``
-plus a stable copy at ``<data_quality_output_dir>/data_quality_dashboard.html``
-(always the latest run).
+the HTML export and a native-Streamlit JSON snapshot to a per-run timestamped
+folder under ``data_quality_output_dir/runs/``, plus a stable copy at
+``<data_quality_output_dir>/data_quality_dashboard.html`` (always the latest
+standalone HTML export).
 """
 
 import json
@@ -22,6 +23,7 @@ from dagster_data_mining.defs.data_quality.data_quality import (
     CLEAN_KEY_COLUMNS,
     RAW_KEY_COLUMNS,
 )
+from dagster_data_mining.defs.data_quality.streamlit_report import serialize_sections
 from dagster_data_mining.load_config import settings
 
 logger = logging.getLogger(__name__)
@@ -144,8 +146,7 @@ def data_quality_dashboard(
     total_pct = 100.0 * (total_raw - total_clean) / total_raw if total_raw else 0.0
     n_checks = int(len(data_quality_validation))
     n_failed = int((~data_quality_validation["passed"]).sum())
-    hero = dq_report.hero_html(
-        [
+    hero_items = [
             (f"{total_raw:,}", "raw rows received (4 tables)", ""),
             (
                 f"{total_clean:,}",
@@ -169,7 +170,7 @@ def data_quality_dashboard(
                 "",
             ),
         ]
-    )
+    hero = dq_report.hero_html(hero_items)
 
     # --- Post-cleaning quality profiles (computed from the clean tables) --
     after_items: list[Any] = []
@@ -328,37 +329,66 @@ def data_quality_dashboard(
         [dq_report.validation_section_html(data_quality_validation)],
     )
 
+    findings_html = dq_report.key_findings_html(
+        overview,
+        clean_profiles,
+        issues_by_dataset,
+        data_quality_validation,
+        avail,
+        avail_branch,
+    )
     findings_section = (
         "Key findings",
         "Computed from this run's data, so the text updates with every pipeline run. "
         "Green = healthy, grey = context, amber = review, red = action needed.",
-        [
-            dq_report.key_findings_html(
-                overview,
-                clean_profiles,
-                issues_by_dataset,
-                data_quality_validation,
-                avail,
-                avail_branch,
-            )
-        ],
+        [findings_html],
     )
 
+    sections = [
+        findings_section,
+        overview_section,
+        effect_section,
+        interp_section,
+        raw_section,
+        clean_section,
+        after_section,
+        validation_section,
+        avail_section,
+    ]
+    streamlit_payload = {
+        "title": "Data Quality & Availability Report",
+        "generated_at": generated_at,
+        "run_id": context.run_id,
+        "hero": [{"value": value, "label": label, "tone": tone} for value, label, tone in hero_items],
+        "overview": overview,
+        "raw_profiles": raw_profiles,
+        "clean_profiles": clean_profiles,
+        "issues_by_dataset": issues_by_dataset,
+        "findings": dq_report.key_findings_data(
+            overview,
+            clean_profiles,
+            issues_by_dataset,
+            data_quality_validation,
+            avail,
+            avail_branch,
+        ),
+        "effect": json.loads(effect.where(pd.notna(effect), None).to_json(orient="records")),
+        "validation": json.loads(data_quality_validation.to_json(orient="records")),
+        "availability": {
+            "product_days": len(avail),
+            "branch_days": len(avail_branch),
+            "products": int(avail["ean_code"].nunique()),
+            "branches": int(avail_branch["shop_branch"].nunique()),
+            "date_min": str(avail["snapshot_date"].min().date()),
+            "date_max": str(avail["snapshot_date"].max().date()),
+            "unknown_stock_product_days": int(avail["stock_data_incomplete"].sum()),
+            "unbalanced_product_days": int(avail["stock_unbalanced"].sum()),
+        },
+        "availability_note_html": dq_report.availability_note_html(),
+        "sections": serialize_sections(sections),
+    }
     html_doc = dq_report.assemble_html(
-        "Data Quality & Availability Report",
-        generated_at,
-        [
-            findings_section,
-            overview_section,
-            effect_section,
-            interp_section,
-            raw_section,
-            clean_section,
-            after_section,
-            validation_section,
-            avail_section,
-        ],
-        hero=hero,
+        "Data Quality & Availability Report", generated_at, sections, hero=hero
     )
 
     # --- Write outputs: per-run folder + stable latest copy ---------------
@@ -367,6 +397,9 @@ def data_quality_dashboard(
     run_dir.mkdir(parents=True, exist_ok=True)
     run_html_path = run_dir / "data_quality_dashboard.html"
     run_html_path.write_text(html_doc, encoding="utf-8")
+    streamlit_path = run_dir / "streamlit_report.json"
+    with streamlit_path.open("w", encoding="utf-8") as f:
+        json.dump(streamlit_payload, f, indent=2, ensure_ascii=False)
     stable_path = base / "data_quality_dashboard.html"
     stable_path.write_text(html_doc, encoding="utf-8")
 
@@ -376,6 +409,7 @@ def data_quality_dashboard(
         "run_id": context.run_id,
         "run_timestamp": generated_at,
         "dashboard": str(run_html_path),
+        "streamlit_report": str(streamlit_path),
         "datasets": overview,
         "issues": issues_by_dataset,
     }
