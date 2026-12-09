@@ -59,6 +59,18 @@ class ModelConfigSubsetTests(unittest.TestCase):
 
 
 class ShippedSettingsTests(unittest.TestCase):
+    def test_simulated_pickup_point_locations_cover_22_ids(self):
+        self.assertTrue(settings.forecasting.pickup_point_locations_simulated)
+        self.assertEqual(len(settings.forecasting.pickup_point_coordinates), 22)
+        self.assertEqual(set(settings.forecasting.pickup_point_coordinates), set(settings.forecasting.pickup_point_location_names))
+        self.assertEqual(len(set(settings.forecasting.pickup_point_labels) - set(settings.forecasting.pickup_point_coordinates)), 2)
+
+    def test_invalid_pickup_point_coordinates_rejected(self):
+        data = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        data["forecasting"]["pickup_point_coordinates"] = {"test": [91, 4]}
+        with self.assertRaises(ValidationError):
+            Settings(**data)
+
     def test_shipped_settings_models_to_train_is_subset_of_available(self):
         self.assertLessEqual(
             set(settings.model.models_to_train), set(settings.model.available_models)

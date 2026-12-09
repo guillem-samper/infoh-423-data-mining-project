@@ -80,8 +80,44 @@ class BuilderTests(unittest.TestCase):
         figure = view.timeline_figure(_clf_predictions(), "main_category", ["Low", "Medium", "High"])
         self.assertEqual(len(figure.data), 3)
         self.assertTrue(all(trace.mode == "markers" for trace in figure.data))
+        self.assertTrue(all(trace.marker.size == 20 for trace in figure.data))
         self.assertGreaterEqual(figure.layout.height, 250)
         self.assertEqual(figure.layout.xaxis.side, "bottom")
+
+    def test_pickup_point_timeline_uses_numeric_order(self):
+        points = _clf_predictions().rename(columns={"main_category": "pickup_point"})
+        points["pickup_point"] = points["pickup_point"].map({"Cat1": "Pickup point 10", "Cat2": "Pickup point 2"})
+        figure = view.timeline_figure(points, "pickup_point", ["Low", "Medium", "High"])
+        self.assertEqual(list(figure.layout.yaxis.categoryarray), ["Pickup point 10", "Pickup point 2"])
+
+    def test_map_uses_selected_date_and_reports_missing_locations(self):
+        points = _clf_predictions().rename(columns={"main_category": "pickup_point"})
+        points.loc[(points["date"] == pd.Timestamp("2026-09-02")) & (points["pickup_point"] == "Cat1"), "predicted_class"] = "Low"
+        figure, missing = view.pickup_map_figure(
+            points, ["Low", "Medium", "High"], {"Cat1": (50.85, 4.35)}, pd.Timestamp("2026-09-02")
+        )
+        self.assertEqual(missing, ["Cat2"])
+        self.assertEqual(list(figure.data[0].text), ["Cat1"])
+        self.assertEqual(list(figure.data[0].lat), [50.85])
+        self.assertEqual(len(figure.data[2].lat), 0)
+        self.assertEqual(figure.data[0].marker.size, 20)
+
+    def test_map_handles_no_coordinates(self):
+        points = _clf_predictions().rename(columns={"main_category": "pickup_point"})
+        figure, missing = view.pickup_map_figure(points, ["Low", "Medium", "High"], {}, pd.Timestamp("2026-09-01"))
+        self.assertEqual(missing, ["Cat1", "Cat2"])
+        self.assertEqual(figure.layout.map.center.lat, 50.85)
+
+    def test_map_resolves_coordinates_from_raw_id_to_label(self):
+        points = _clf_predictions().rename(columns={"main_category": "pickup_point"})
+        with patch.object(settings.forecasting, "pickup_point_labels", {"raw-id": "Cat1"}), \
+             patch.object(settings.forecasting, "pickup_point_location_names", {"raw-id": "Example, Street 1"}):
+            figure, missing = view.pickup_map_figure(
+                points, ["Low", "Medium", "High"], {"raw-id": (50.85, 4.35)}, pd.Timestamp("2026-09-01")
+            )
+        self.assertEqual(missing, ["Cat2"])
+        self.assertEqual(list(figure.data[2].text), ["Cat1"])
+        self.assertEqual(list(figure.data[2].hovertext), ["Example, Street 1"])
 
     def test_next_day_table_includes_every_probability_and_category(self):
         table = view.next_day_table(_clf_predictions(), "main_category", ["Low", "Medium", "High"])
@@ -164,7 +200,11 @@ class AssetTests(unittest.TestCase):
                 page = Path(__file__).resolve().parents[2] / "src" / "project_app" / "pages" / "3_Daily_Sales_Forecasting.py"
                 app = AppTest.from_file(str(page)).run(timeout=30)
                 self.assertFalse(app.exception)
+                self.assertTrue(any("Simulated locations" in warning.value for warning in app.warning))
                 self.assertEqual(app.dataframe[0].value.iloc[0]["p_High"], 70.0)
+                app.selectbox[0].set_value(pd.Timestamp("2026-09-02")).run(timeout=30)
+                self.assertFalse(app.exception)
+                self.assertEqual(pd.Timestamp(app.selectbox[0].value), pd.Timestamp("2026-09-02"))
                 self.assertEqual(app.multiselect[0].value, ["Cat1", "Cat2"])
                 app.multiselect[0].set_value(["Cat1"]).run(timeout=30)
                 self.assertFalse(app.exception)

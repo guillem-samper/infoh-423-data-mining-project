@@ -115,6 +115,9 @@ class ForecastingConfig(BaseModel):
     # these instead of the codes). Values must be unique and non-empty;
     # unmapped codes fall back to the raw code (see pickup_point_label).
     pickup_point_labels: dict[str, str] = Field(default_factory=dict)
+    pickup_point_coordinates: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    pickup_point_location_names: dict[str, str] = Field(default_factory=dict)
+    pickup_point_locations_simulated: bool = False
 
     @model_validator(mode="after")
     def _pickup_point_labels_must_be_unique_and_nonempty(self) -> "ForecastingConfig":
@@ -134,6 +137,9 @@ class ForecastingConfig(BaseModel):
                 f"forecasting.pickup_point_labels: duplicate label(s) {sorted(dupes)}; "
                 "each label must map to exactly one pickup-point code"
             )
+        for code, (latitude, longitude) in self.pickup_point_coordinates.items():
+            if not code.strip() or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                raise ValueError(f"forecasting.pickup_point_coordinates: invalid coordinates for {code!r}")
         return self
 
     def pickup_point_label(self, code: str) -> str:

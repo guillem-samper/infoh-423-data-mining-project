@@ -1,6 +1,8 @@
 """Read and display the inputs captured by the demand outlook asset."""
 
 import json
+import math
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -8,7 +10,12 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from dagster_data_mining.defs.sales_forecasting import outlook_dashboard as outlook
+from dagster_data_mining.load_config import settings
 from project_app.theme import apply_plotly_theme
+
+
+def pickup_point_sort_key(label: str) -> list:
+    return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", label)]
 
 
 def load_snapshot(output_dir: Path) -> tuple[dict, dict[str, pd.DataFrame]]:
@@ -33,13 +40,13 @@ def load_snapshot(output_dir: Path) -> tuple[dict, dict[str, pd.DataFrame]]:
 
 def timeline_figure(frame: pd.DataFrame, dimension: str, class_names: list[str]) -> go.Figure:
     dates = sorted(frame["date"].unique())
-    labels = sorted(frame[dimension].astype(str).unique())
+    labels = sorted(frame[dimension].astype(str).unique(), key=pickup_point_sort_key if dimension == "pickup_point" else None)
     fig = go.Figure()
     for position, name in enumerate(class_names):
         rows = frame[frame["predicted_class"] == name]
         fig.add_scatter(
             x=rows["date"], y=rows[dimension].astype(str), mode="markers", name=name,
-            marker={"size": 14, "color": outlook._class_color(name, position)},
+            marker={"size": 20, "color": outlook._class_color(name, position)},
             customdata=rows["predicted_class"],
             hovertemplate="%{y}<br>%{x|%a %d %b %Y}<br>%{customdata}<extra></extra>",
         )
@@ -52,6 +59,37 @@ def timeline_figure(frame: pd.DataFrame, dimension: str, class_names: list[str])
     )
     apply_plotly_theme(fig)
     return fig
+
+
+def pickup_map_figure(frame: pd.DataFrame, class_names: list[str], coordinates: dict, forecast_date: pd.Timestamp) -> tuple[go.Figure, list[str]]:
+    frame = frame[frame["date"] == forecast_date]
+    locations = {settings.forecasting.pickup_point_label(code): location for code, location in coordinates.items()}
+    missing = sorted(set(frame["pickup_point"].astype(str)) - locations.keys(), key=pickup_point_sort_key)
+    mapped = frame[frame["pickup_point"].astype(str).isin(locations)].copy()
+    mapped["latitude"] = mapped["pickup_point"].map(lambda point: locations[str(point)][0])
+    mapped["longitude"] = mapped["pickup_point"].map(lambda point: locations[str(point)][1])
+    location_names = {settings.forecasting.pickup_point_label(code): name for code, name in settings.forecasting.pickup_point_location_names.items()}
+    mapped["location_name"] = mapped["pickup_point"].map(location_names).fillna("")
+    fig = go.Figure()
+    for position, name in enumerate(class_names):
+        rows = mapped[mapped["predicted_class"] == name]
+        units = rows["predicted_units"] if "predicted_units" in rows else None
+        fig.add_trace(go.Scattermap(
+            lat=rows["latitude"], lon=rows["longitude"], mode="markers", name=name,
+            marker={"size": 20, "color": outlook._class_color(name, position), "opacity": 0.9},
+            text=rows["pickup_point"], hovertext=rows["location_name"], customdata=units,
+            hovertemplate="%{text}<br>%{hovertext}<br>" + name + ("<br>Expected units: %{customdata:.1f}" if units is not None else "") + "<extra></extra>",
+        ))
+    center = {"lat": float(mapped["latitude"].mean()), "lon": float(mapped["longitude"].mean())} if not mapped.empty else {"lat": 50.85, "lon": 4.35}
+    span = max(mapped["longitude"].max() - mapped["longitude"].min(), (mapped["latitude"].max() - mapped["latitude"].min()) * 1.6, 0.12) if not mapped.empty else 0.12
+    zoom = max(5, min(12, math.log2(360 / span) - 1.5))
+    fig.update_layout(
+        map={"style": "carto-positron", "center": center, "zoom": zoom},
+        height=450, margin={"l": 0, "r": 0, "t": 35, "b": 0},
+        legend={"orientation": "h", "y": 1.08, "x": 0},
+    )
+    apply_plotly_theme(fig)
+    return fig, missing
 
 
 def next_day_table(frame: pd.DataFrame, dimension: str, class_names: list[str]) -> pd.DataFrame:
@@ -84,7 +122,7 @@ def render_next_day(frame: pd.DataFrame, dimension: str, class_names: list[str])
 
 
 def render_week(frame: pd.DataFrame, dimension: str, class_names: list[str], key: str) -> None:
-    options = sorted(frame[dimension].dropna().astype(str).unique())
+    options = sorted(frame[dimension].dropna().astype(str).unique(), key=pickup_point_sort_key if dimension == "pickup_point" else None)
     state_key = f"{key}_selection"
     if st.button("Select all", key=f"{key}_all"):
         st.session_state[state_key] = options
@@ -96,6 +134,16 @@ def render_week(frame: pd.DataFrame, dimension: str, class_names: list[str], key
     if filtered.empty:
         st.info("Select at least one item to see its forecast.")
         return
+    if dimension == "pickup_point":
+        st.subheader("Demand by location")
+        if settings.forecasting.pickup_point_locations_simulated:
+            st.warning("Simulated locations: pickup-point IDs are randomly assigned to addresses. Map forecasts do not represent actual demand at these locations.")
+        dates = sorted(filtered["date"].unique())
+        selected_date = st.selectbox("Forecast date", dates, format_func=lambda date: pd.Timestamp(date).strftime("%a %d %b %Y"), key="pickup_map_date")
+        map_figure, missing = pickup_map_figure(filtered, class_names, settings.forecasting.pickup_point_coordinates, selected_date)
+        st.plotly_chart(map_figure, use_container_width=True, key="pickup_map")
+        if missing:
+            st.warning(f"Locations unavailable for {len(missing)} pickup point(s): {', '.join(missing)}.")
     st.plotly_chart(timeline_figure(filtered, dimension, class_names), use_container_width=True, key=f"{key}_timeline")
     counts = outlook._class_share_fig(filtered, class_names, "", label="categories" if dimension == "main_category" else "pickup points")
     counts.update_layout(title=None, height=280)
