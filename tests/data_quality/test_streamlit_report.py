@@ -87,6 +87,64 @@ def test_load_latest_report_follows_the_run_snapshot(tmp_path):
     assert payload == {"title": "Data Quality"}
 
 
+def test_html_export_contains_current_streamlit_views_and_charts(tmp_path):
+    from project_app.data_quality_export import build_data_quality_html
+
+    def chart(title):
+        figure = go.Figure(go.Bar(x=["A"], y=[1], name=title))
+        return {"title": title, "figure_json": figure.to_json()}
+
+    headings = [
+        "Cleaning impact",
+        "Raw data quality",
+        "Cleaning rules",
+        "Quality after cleaning",
+        "Validation checks",
+        "Daily availability",
+    ]
+    chart_titles = ["Overview chart", "Raw chart", "Rule chart", "Clean chart", "Availability chart"]
+    charts_by_section = {
+        "Cleaning impact": [chart(chart_titles[0])],
+        "Raw data quality": [chart(chart_titles[1])],
+        "Cleaning rules": [chart(chart_titles[2])],
+        "Quality after cleaning": [chart(chart_titles[3])],
+        "Daily availability": [chart(chart_titles[4])],
+    }
+    payload = {
+        "hero": [{"label": "Rows", "value": "10"}],
+        "findings": [{"heading": "Data reliability", "cards": [{"title": "All checks pass", "body": "No failing rows."}]}],
+        "sections": [
+            {"heading": heading, "intro": "Section context", "charts": charts_by_section.get(heading, [])}
+            for heading in headings
+        ],
+        "overview": [],
+        "issues_by_dataset": {},
+        "clean_profiles": {},
+        "raw_profiles": {},
+        "effect": [],
+        "validation": [{"dataset": "clean_customers", "check": "valid", "failing_rows": 0, "passed": True}],
+        "availability": {
+            "product_days": 10,
+            "date_min": "2025-01-01",
+            "date_max": "2025-01-02",
+            "products": 2,
+            "branches": 1,
+            "unknown_stock_product_days": 0,
+            "unbalanced_product_days": 0,
+        },
+        "availability_note_html": "<p>Coverage note.</p>",
+    }
+
+    html_report = build_data_quality_html(payload, {"run_id": "run-1", "run_timestamp": "2026-12-09"})
+
+    assert html_report.count('class="view"') == 5
+    assert "All checks pass" in html_report
+    assert "No failing rows." in html_report
+    assert "Coverage note." in html_report
+    assert all(title in html_report for title in chart_titles)
+    assert html_report.count("Plotly.newPlot(") == len(chart_titles)
+
+
 def test_native_data_quality_page_renders_snapshot(monkeypatch, tmp_path):
     from streamlit.testing.v1 import AppTest
 
@@ -105,7 +163,22 @@ def test_native_data_quality_page_renders_snapshot(monkeypatch, tmp_path):
     ]
     payload = {
         "hero": [{"value": "1", "label": f"Hero {index}", "tone": ""} for index in range(5)],
-        "sections": [{"heading": heading, "intro": "Section context", "charts": []} for heading in headings],
+        "sections": [
+            {
+                "heading": heading,
+                "intro": "Section context",
+                "charts": [
+                    {
+                        "panel": "Rows dropped",
+                        "title": "Rows dropped by dataset",
+                        "figure_json": '{"data": []}',
+                    }
+                ]
+                if heading == "Cleaning impact"
+                else [],
+            }
+            for heading in headings
+        ],
         "findings": [{"heading": "Data reliability", "cards": [{"tone": "good", "title": "All checks pass", "body": "No failing rows."}]}],
         "overview": [],
         "issues_by_dataset": {},
@@ -134,8 +207,17 @@ def test_native_data_quality_page_renders_snapshot(monkeypatch, tmp_path):
     app = AppTest.from_file(str(page_path)).run(timeout=15)
 
     assert not app.exception
-    assert app.title[0].value == "Stream 1: Data quality"
+    assert app.title[0].value == "Data quality"
+    assert app.download_button[0].label == "Download report as HTML"
     assert any("All checks pass" in item.value for item in app.markdown)
+    assert [tab.label for tab in app.tabs] == ["Overview", "Raw data", "Cleaning", "Validation", "Daily availability"]
+    assert any("overview-summary-by-dataset" in item.value for item in app.markdown)
+    assert any("overview-cleaning-impact-charts" in item.value for item in app.markdown)
+    assert not any("overview-cleaning-impact-panel-rows-dropped-0" in item.value for item in app.markdown)
+    assert any("Rows dropped" in item.value for item in app.subheader)
+    assert any("Rows dropped by dataset" in item.value for item in app.subheader)
+    chart_expanders = [item.label for item in app.expander if "charts" in item.label.lower()]
+    assert chart_expanders == ["Cleaning impact charts"]
 
 
 def test_structured_findings_keep_the_original_html_copy():

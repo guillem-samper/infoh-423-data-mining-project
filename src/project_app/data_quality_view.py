@@ -3,8 +3,10 @@
 Functions: load_latest_report, render_data_quality_page.
 """
 
+import html
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import pandas as pd
@@ -13,6 +15,7 @@ import streamlit as st
 
 from dagster_data_mining.defs.data_quality import report as dq_report
 from dagster_data_mining.defs.data_quality.data_quality import CATEGORY_LABELS, category_totals
+from project_app.data_quality_export import build_data_quality_html
 from project_app.theme import apply_app_theme, apply_plotly_theme
 
 
@@ -59,15 +62,23 @@ def _section(payload: dict[str, Any], heading: str) -> dict[str, Any]:
     return section
 
 
+def _anchor(prefix: str, label: str, index: int | None = None) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-") or "section"
+    suffix = f"-{index}" if index is not None else ""
+    return f"{prefix}-{slug}{suffix}"
+
+
+def _heading(label: str, anchor_id: str, level: int = 3) -> None:
+    if level <= 2:
+        st.header(label, anchor=anchor_id)
+    else:
+        st.subheader(label, anchor=anchor_id)
+
+
 def _render_chart(chart: dict[str, Any]) -> None:
     if chart.get("panel"):
-        st.subheader(chart["panel"])
         if chart.get("description"):
             st.caption(chart["description"])
-    elif chart.get("title"):
-        st.subheader(chart["title"])
-    if chart.get("title") and chart.get("panel"):
-        st.markdown(f"**{chart['title']}**")
     if chart.get("subtitle"):
         st.caption(chart["subtitle"])
     figure = go.Figure(json.loads(chart["figure_json"]))
@@ -76,66 +87,116 @@ def _render_chart(chart: dict[str, Any]) -> None:
     st.plotly_chart(figure, use_container_width=True)
 
 
-def _render_charts(section: dict[str, Any]) -> None:
+def _render_charts(section: dict[str, Any], prefix: str) -> None:
     pending_panels = []
+
+    def render_chart(index: int, chart: dict[str, Any]) -> None:
+        if chart.get("title"):
+            _heading(chart["title"], _anchor(f"{prefix}-chart", chart["title"], index), level=4)
+        _render_chart(chart)
 
     def flush_panels() -> None:
         if not pending_panels:
             return
-        columns = st.columns(2)
-        for index, chart in enumerate(pending_panels):
-            with columns[index % 2]:
-                _render_chart(chart)
+        grouped_panels = {}
+        for chart_index, chart in pending_panels:
+            grouped_panels.setdefault(chart["panel"], []).append((chart_index, chart))
+        for panel, charts in grouped_panels.items():
+            _heading(panel, _anchor(f"{prefix}-panel", panel, charts[0][0]), level=3)
+            columns = st.columns(min(2, len(charts)))
+            for column_index, (chart_index, chart) in enumerate(charts):
+                with columns[column_index % len(columns)]:
+                    render_chart(chart_index, chart)
         pending_panels.clear()
 
-    for chart in section.get("charts", []):
+    for index, chart in enumerate(section.get("charts", [])):
         if chart.get("panel"):
-            pending_panels.append(chart)
+            pending_panels.append((index, chart))
         else:
             flush_panels()
-            _render_chart(chart)
+            render_chart(index, chart)
     flush_panels()
 
 
-def _render_hero(payload: dict[str, Any]) -> None:
-    columns = st.columns(len(payload["hero"]))
-    for column, item in zip(columns, payload["hero"], strict=True):
-        column.metric(item["label"], item["value"])
+def _render_charts_expander(
+    sections: list[tuple[dict[str, Any], str, str]], label: str, prefix: str
+) -> None:
+    chart_sections = [(section, toc_prefix) for section, _, toc_prefix in sections if section.get("charts")]
+    if not chart_sections:
+        return
+    _heading(label, f"{prefix}-charts")
+    with st.expander(label, expanded=False):
+        for section, section_label, toc_prefix in sections:
+            if not section.get("charts"):
+                continue
+            if section_label:
+                _heading(section_label, f"{toc_prefix}-charts")
+            _render_charts(section, toc_prefix)
 
 
-def _render_overview(payload: dict[str, Any]) -> None:
-    for group in payload.get("findings", []):
-        st.subheader(group["heading"])
-        columns = st.columns(2)
-        for index, card in enumerate(group["cards"]):
-            with columns[index % 2].container(border=True):
-                st.markdown(f"**{card['title']}**")
-                st.write(card["body"])
-    section = _section(payload, "Cleaning impact")
-    columns = st.columns(min(4, max(1, len(payload["overview"]))))
-    for index, row in enumerate(payload["overview"]):
-        columns[index % len(columns)].metric(
-            dq_report.pretty(row["dataset"]),
-            f"{row['rows_after']:,} clean rows",
-            f"-{row['rows_removed']:,} ({row['pct_removed']:.2f}%) from raw",
+def _render_view_sidebar(items: list[tuple[str, str]]) -> None:
+    st.markdown("#### On this view")
+    links = [
+        f'<a href="#{html.escape(anchor, quote=True)}" '
+        'style="display:block;padding:0.35rem 0;color:#56564b;text-decoration:none;">'
+        f"{html.escape(label)}</a>"
+        for label, anchor in items
+    ]
+    st.markdown(
+        '<nav aria-label="Data quality view contents">' + "".join(links) + "</nav>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_view_layout(items: list[tuple[str, str]], render) -> None:
+    navigation, content = st.columns([1, 4], gap="large")
+    with navigation:
+        _render_view_sidebar(items)
+    with content:
+        render()
+
+
+def _render_metric_table(metrics: list[dict[str, Any]]) -> None:
+    if metrics:
+        st.dataframe(
+            pd.DataFrame([{"Measure": item["label"], "Value": item["value"]} for item in metrics]),
+            hide_index=True,
+            width="stretch",
         )
-    _render_charts(section)
 
-    section = _section(payload, "Summary by dataset")
+
+def _render_findings(groups: list[dict[str, Any]], prefix: str) -> None:
+    for index, group in enumerate(groups):
+        _heading(group["heading"], _anchor(f"{prefix}-finding", group["heading"], index))
+        cards = group["cards"]
+        items = [f"- **{card['title']}**" for card in cards]
+        if items:
+            st.markdown("\n".join(items))
+        if cards:
+            with st.expander(f"Read {group['heading'].lower()} finding details"):
+                for card in cards:
+                    st.markdown(f"**{card['title']}**")
+                    st.write(card["body"])
+
+
+def _render_dataset_summary(payload: dict[str, Any]) -> None:
     issues_by_dataset = payload["issues_by_dataset"]
-    summary = []
+    profiles = payload["clean_profiles"]
+    rows = []
     for row in payload["overview"]:
         dataset = row["dataset"]
-        profile = payload["clean_profiles"].get(dataset, {})
         operations = dq_report._ops_counts(issues_by_dataset.get(dataset, {}))
         top_rule = max(operations, key=operations.get) if operations else None
+        profile = profiles.get(dataset, {})
         missing = sum(profile.get("missing_per_column", {}).values())
         duplicates = profile.get("duplicate_key_rows", 0)
-        summary.append(
+        rows.append(
             {
                 "Dataset": dq_report.pretty(dataset),
+                "Raw rows": row["rows_after"] + row["rows_removed"],
+                "Clean rows": row["rows_after"],
                 "Rows dropped": row["rows_removed"],
-                "Raw rows removed (%)": row["pct_removed"],
+                "Dropped (%)": row["pct_removed"],
                 "Most frequent rule": dq_report._rule(top_rule) if top_rule else "None",
                 "Rule rows affected": operations.get(top_rule, 0) if top_rule else 0,
                 "Missing values remaining": missing,
@@ -143,39 +204,79 @@ def _render_overview(payload: dict[str, Any]) -> None:
                 "Status": "Review" if missing or duplicates else "Clean",
             }
         )
-    st.dataframe(pd.DataFrame(summary), hide_index=True, width="stretch")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+
+def _render_overview(payload: dict[str, Any]) -> None:
+    _heading("Overview", "overview-heading", level=2)
+    _render_metric_table(payload.get("hero", []))
+    _render_findings(payload.get("findings", []), "overview")
+
+    section = _section(payload, "Cleaning impact")
+    _render_charts_expander(
+        [(section, "", "overview-cleaning-impact")],
+        "Cleaning impact charts",
+        "overview-cleaning-impact",
+    )
+
+    _section(payload, "Summary by dataset")
+    _heading("Summary by dataset", "overview-summary-by-dataset")
+    _render_dataset_summary(payload)
 
     _section(payload, "Effect on results")
+    _heading("Effect on results", "overview-effect-on-results")
     st.dataframe(pd.DataFrame(payload["effect"]), hide_index=True, width="stretch")
 
 
-def _render_profiles(profiles: dict[str, dict[str, Any]]) -> None:
+def _render_profiles(profiles: dict[str, dict[str, Any]], prefix: str) -> None:
+    summary = []
+    missing_rows = []
     for dataset, profile in profiles.items():
-        st.subheader(dq_report.pretty(dataset))
-        columns = st.columns(3)
-        columns[0].metric("Rows", f"{profile['rows']:,}")
-        columns[1].metric("Columns", f"{profile['columns']:,}")
-        columns[2].metric("Duplicate business keys", f"{profile['duplicate_key_rows']:,}")
-        missing = [
-            {"Column": name, "Missing rows": count}
-            for name, count in profile["missing_per_column"].items()
-            if count
+        missing_per_column = profile["missing_per_column"]
+        missing_count = sum(missing_per_column.values())
+        summary.append(
+            {
+                "Dataset": dq_report.pretty(dataset),
+                "Rows": profile["rows"],
+                "Columns": profile["columns"],
+                "Duplicate business keys": profile["duplicate_key_rows"],
+                "Missing values": missing_count,
+            }
+        )
+        positive_missing = [
+            (name, count) for name, count in missing_per_column.items() if count
         ]
-        if missing:
-            st.dataframe(pd.DataFrame(missing), hide_index=True, width="stretch")
+        if positive_missing:
+            missing_rows.extend(
+                {"Dataset": dq_report.pretty(dataset), "Column": name, "Missing rows": count}
+                for name, count in positive_missing
+            )
         else:
-            st.success("No missing values in this dataset.")
+            missing_rows.append(
+                {"Dataset": dq_report.pretty(dataset), "Column": "No missing values", "Missing rows": 0}
+            )
+    _heading("Dataset profile", f"{prefix}-dataset-profile")
+    st.dataframe(pd.DataFrame(summary), hide_index=True, width="stretch")
+    _heading("Missing values by column", f"{prefix}-missing-values-by-column")
+    st.dataframe(pd.DataFrame(missing_rows), hide_index=True, width="stretch")
 
 
 def _render_cleaning_rules(payload: dict[str, Any]) -> None:
+    totals_rows = []
+    rule_rows = []
     for dataset, issues in payload["issues_by_dataset"].items():
-        st.subheader(dq_report.pretty(dataset))
         totals = category_totals(issues)
-        columns = st.columns(3)
-        for column, category in zip(columns, ("removed", "aggregated", "corrected"), strict=True):
-            column.metric(f"{CATEGORY_LABELS[category]} rows affected", f"{totals[category]:,}")
-        rows = [
+        totals_rows.append(
             {
+                "Dataset": dq_report.pretty(dataset),
+                "Removed": totals["removed"],
+                "Aggregated": totals["aggregated"],
+                "Corrected": totals["corrected"],
+            }
+        )
+        rule_rows.extend(
+            {
+                "Dataset": dq_report.pretty(dataset),
                 "Rule": dq_report._rule(name),
                 "Operation": CATEGORY_LABELS[dq_report.rule_category(name)],
                 "Rows affected": int(value),
@@ -184,35 +285,42 @@ def _render_cleaning_rules(payload: dict[str, Any]) -> None:
             if name not in {"rows_before", "rows_after", "rows_removed_total"}
             and isinstance(value, int)
             and value > 0
-        ]
-        if rows:
-            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        )
+    _heading("Operation totals by dataset", "cleaning-operation-totals")
+    st.dataframe(pd.DataFrame(totals_rows), hide_index=True, width="stretch")
+    _heading("Cleaning rules", "cleaning-rules")
+    if rule_rows:
+        st.dataframe(pd.DataFrame(rule_rows), hide_index=True, width="stretch")
 
 
 def _render_validation(payload: dict[str, Any]) -> None:
     validation = pd.DataFrame(payload["validation"])
-    passed = int(validation["passed"].sum()) if not validation.empty else 0
-    failed = len(validation) - passed
-    first, second, third = st.columns(3)
-    first.metric("Checks", f"{len(validation):,}")
-    second.metric("Passed", f"{passed:,}")
-    third.metric("Failed", f"{failed:,}")
+    summary = []
     for dataset, checks in validation.groupby("dataset", sort=True):
-        failures = checks.loc[~checks["passed"]]
-        if failures.empty:
-            st.success(f"{dq_report.pretty(dataset)}: all {len(checks)} checks passed")
-        else:
-            st.error(f"{dq_report.pretty(dataset)}: {len(failures)} of {len(checks)} checks failed")
+        passed = int(checks["passed"].sum())
+        failed = len(checks) - passed
+        summary.append(
+            {
+                "Dataset": dq_report.pretty(dataset),
+                "Checks": len(checks),
+                "Passed": passed,
+                "Failed": failed,
+                "Status": "Review" if failed else "Passed",
+            }
+        )
+    _heading("Checks by dataset", "validation-checks-by-dataset")
+    st.dataframe(pd.DataFrame(summary), hide_index=True, width="stretch")
     if not validation.empty:
         validation = validation.rename(
             columns={"dataset": "Dataset", "check": "Check", "failing_rows": "Failing rows", "passed": "Passed"}
         )
+        validation["Dataset"] = validation["Dataset"].map(dq_report.pretty)
+        _heading("Check details", "validation-check-details")
         st.dataframe(validation, hide_index=True, width="stretch")
 
 
 def _render_availability(payload: dict[str, Any], section: dict[str, Any]) -> None:
     availability = payload["availability"]
-    columns = st.columns(3)
     metrics = [
         ("Observed product-days", f"{availability['product_days']:,}"),
         ("Period covered", f"{availability['date_min']} to {availability['date_max']}"),
@@ -221,10 +329,105 @@ def _render_availability(payload: dict[str, Any], section: dict[str, Any]) -> No
         ("Product-days with unknown stock", f"{availability['unknown_stock_product_days']:,}"),
         ("Unbalanced product-days", f"{availability['unbalanced_product_days']:,}"),
     ]
-    for index, (label, value) in enumerate(metrics):
-        columns[index % 3].metric(label, value)
+    _heading("Availability summary", "availability-summary")
+    st.dataframe(
+        pd.DataFrame([{"Measure": label, "Value": value} for label, value in metrics]),
+        hide_index=True,
+        width="stretch",
+    )
     st.markdown(payload["availability_note_html"], unsafe_allow_html=True)
-    _render_charts(section)
+    _render_charts_expander(
+        [(section, "", "daily-availability")],
+        "Availability charts",
+        "daily-availability",
+    )
+
+
+def _render_raw_view(payload: dict[str, Any]) -> None:
+    _heading("Raw data", "raw-data-heading", level=2)
+    section = _section(payload, "Raw data quality")
+    _render_profiles(payload["raw_profiles"], "raw-profile")
+    _render_charts_expander(
+        [(section, "", "raw-data-quality")],
+        "Raw data quality charts",
+        "raw-data-quality",
+    )
+
+
+def _render_cleaning_view(payload: dict[str, Any]) -> None:
+    _heading("Cleaning", "cleaning-heading", level=2)
+    rules_section = _section(payload, "Cleaning rules")
+    _render_cleaning_rules(payload)
+
+    quality_section = _section(payload, "Quality after cleaning")
+    _heading("Quality after cleaning", "quality-after-cleaning")
+    _render_profiles(payload["clean_profiles"], "clean-profile")
+    _render_charts_expander(
+        [
+            (rules_section, "Cleaning rule charts", "cleaning-rules"),
+            (quality_section, "Post-cleaning charts", "quality-after-cleaning"),
+        ],
+        "Cleaning charts",
+        "cleaning",
+    )
+
+
+def _render_validation_view(payload: dict[str, Any]) -> None:
+    _heading("Validation", "validation-heading", level=2)
+    _section(payload, "Validation checks")
+    _render_validation(payload)
+
+
+def _render_availability_view(payload: dict[str, Any]) -> None:
+    _heading("Daily availability", "daily-availability-heading", level=2)
+    section = _section(payload, "Daily availability")
+    _render_availability(payload, section)
+
+
+def _view_toc(payload: dict[str, Any], view: str) -> list[tuple[str, str]]:
+    if view == "Overview":
+        items = [("Overview", "overview-heading")]
+        items.extend(
+            (group["heading"], _anchor("overview-finding", group["heading"], index))
+            for index, group in enumerate(payload.get("findings", []))
+        )
+        items.append(("Cleaning impact charts", "overview-cleaning-impact-charts"))
+        return items + [
+            ("Summary by dataset", "overview-summary-by-dataset"),
+            ("Effect on results", "overview-effect-on-results"),
+        ]
+    if view == "Raw data":
+        return [
+            ("Raw data", "raw-data-heading"),
+            ("Dataset profile", "raw-profile-dataset-profile"),
+            ("Missing values by column", "raw-profile-missing-values-by-column"),
+            ("Raw data quality charts", "raw-data-quality-charts"),
+        ]
+    if view == "Cleaning":
+        return [
+            ("Cleaning", "cleaning-heading"),
+            ("Cleaning charts", "cleaning-charts"),
+            ("Operation totals by dataset", "cleaning-operation-totals"),
+            ("Cleaning rules", "cleaning-rules"),
+            ("Quality after cleaning", "quality-after-cleaning"),
+            ("Dataset profile", "clean-profile-dataset-profile"),
+            ("Missing values by column", "clean-profile-missing-values-by-column"),
+        ]
+    if view == "Validation":
+        return [
+            ("Validation", "validation-heading"),
+            ("Checks by dataset", "validation-checks-by-dataset"),
+            ("Check details", "validation-check-details"),
+        ]
+    return [
+        ("Daily availability", "daily-availability-heading"),
+        ("Availability summary", "availability-summary"),
+        ("Availability charts", "daily-availability-charts"),
+    ]
+
+
+def _section_payload(payload: dict[str, Any], heading: str) -> dict[str, Any]:
+    return next((item for item in payload["sections"] if item["heading"] == heading), {})
 
 
 def render_data_quality_page(output_dir: Path) -> None:
@@ -242,48 +445,37 @@ def render_data_quality_page(output_dir: Path) -> None:
     """
     st.set_page_config(page_title="Data Quality", layout="wide")
     apply_app_theme()
-    st.title("Stream 1: Data quality")
+    st.title("Data quality")
     latest, payload = load_latest_report(output_dir)
     if latest is None:
         st.info("No data-quality report is available yet. Materialize the data_quality_dashboard asset in Dagster.")
         st.link_button("Open Dagster", "http://localhost:3000")
         return
 
-    export_path = Path(latest.get("dashboard", output_dir / "data_quality_dashboard.html"))
     st.caption(f"Latest run: {latest.get('run_timestamp', 'unknown')} · Run ID: {latest.get('run_id', 'unknown')}")
-    if export_path.is_file():
-        st.download_button(
-            "Download standalone HTML report",
-            export_path.read_bytes(),
-            file_name=export_path.name,
-            mime="text/html",
-        )
     if payload is None:
-        st.warning("This run predates the native Streamlit snapshot. Re-materialize data_quality_dashboard in Dagster to refresh the page.")
+        st.warning("This run predates the current Streamlit report snapshot, so an HTML export cannot be built.")
         return
 
-    st.caption("Happy Hours Market · Workstream 1: data quality & availability")
-    _render_hero(payload)
+    st.download_button(
+        "Download report as HTML",
+        data=build_data_quality_html(payload, latest),
+        file_name="data_quality_report.html",
+        mime="text/html",
+        icon=":material/download:",
+    )
+    st.caption("Happy Hours Market · Data quality & availability")
     overview_tab, raw_tab, cleaning_tab, validation_tab, availability_tab = st.tabs(
         ["Overview", "Raw data", "Cleaning", "Validation", "Daily availability"]
     )
-    with overview_tab:
-        _render_overview(payload)
-    with raw_tab:
-        section = _section(payload, "Raw data quality")
-        _render_profiles(payload["raw_profiles"])
-        _render_charts(section)
-    with cleaning_tab:
-        section = _section(payload, "Cleaning rules")
-        _render_cleaning_rules(payload)
-        _render_charts(section)
-        section = _section(payload, "Quality after cleaning")
-        _render_profiles(payload["clean_profiles"])
-        _render_charts(section)
-    with validation_tab:
-        _section(payload, "Validation checks")
-        _render_validation(payload)
-    with availability_tab:
-        section = _section(payload, "Daily availability")
-        _render_availability(payload, section)
+    views = [
+        (overview_tab, "Overview", _render_overview),
+        (raw_tab, "Raw data", _render_raw_view),
+        (cleaning_tab, "Cleaning", _render_cleaning_view),
+        (validation_tab, "Validation", _render_validation_view),
+        (availability_tab, "Daily availability", _render_availability_view),
+    ]
+    for tab, name, renderer in views:
+        with tab:
+            _render_view_layout(_view_toc(payload, name), lambda renderer=renderer: renderer(payload))
     st.caption("Confidential. Contains private Happy Hours Market data, for the INFOH423 project only; do not share or republish.")

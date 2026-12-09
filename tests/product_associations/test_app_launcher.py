@@ -67,7 +67,7 @@ def test_project_home_page_loads_and_workstream_pages_exist():
 
     assert not app.exception
     assert {path.name for path in (app_root / "pages").glob("*.py")} == {
-        "1_Data_Mining.py",
+        "1_Rule_Mining.py",
         "2_Data_Quality.py",
         "3_Daily_Sales_Forecasting.py",
     }
