@@ -49,6 +49,29 @@ def test_serialize_sections_preserves_all_report_charts_and_copy():
     assert chart.layout.title.text == "Chart title<br><sup>Chart context</sup>"
 
 
+def test_streamlit_plotly_theme_recolors_saved_report_palette():
+    from project_app.theme import apply_plotly_theme
+
+    figure = go.Figure(
+        [
+            go.Bar(
+                x=["Removed", "Aggregated", "No stock", "Coverage"],
+                y=[1, 2, 3, 4],
+                marker_color=["#C4553F", "#D9A21B", "#565956", "#D9D6CC"],
+                marker_line_color="#444",
+            ),
+            go.Scatter(x=[1], y=[1], marker_color="#D9A21B"),
+        ]
+    )
+
+    apply_plotly_theme(figure)
+
+    assert list(figure.data[0].marker.color) == ["#B44B30", "#A98F00", "#8C8A82", "#ECE8DC"]
+    assert figure.data[0].marker.line.color == "#2E2E2A"
+    assert figure.data[1].marker.line.color == "#2E2E2A"
+    assert list(figure.layout.colorway) == ["#2E2E2A", "#A98F00", "#8C8A82", "#2F7D52", "#B44B30"]
+
+
 def test_load_latest_report_follows_the_run_snapshot(tmp_path):
     from project_app.data_quality_view import load_latest_report
 
@@ -112,7 +135,7 @@ def test_native_data_quality_page_renders_snapshot(monkeypatch, tmp_path):
 
     assert not app.exception
     assert app.title[0].value == "Stream 1: Data quality"
-    assert any("All checks pass" in item.value for item in app.success)
+    assert any("All checks pass" in item.value for item in app.markdown)
 
 
 def test_structured_findings_keep_the_original_html_copy():

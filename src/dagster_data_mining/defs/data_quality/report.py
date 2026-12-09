@@ -43,26 +43,26 @@ logger = logging.getLogger(__name__)
 # tweak the hex values here (and the CSS variables below) to match exactly.
 # ---------------------------------------------------------------------------
 
-GREEN_DARK = "#17402B"
+GREEN_DARK = "#2E2E2A"
 GREEN = "#2F7D52"
-GREEN_MID = "#5E9E78"
-GREEN_SOFT = "#E5F0E9"
-CHARCOAL = "#2B2D2B"
+GREEN_MID = GREEN
+GREEN_SOFT = "#F4F0E6"
+CHARCOAL = "#2E2E2A"
 WARM_GREY = "#8C8A82"
-WARM_GREY_LIGHT = "#D9D6CC"
-INK = "#2A2B29"
+WARM_GREY_LIGHT = "#ECE8DC"
+INK = "#2E2E2A"
 MUTED = "#6B6963"
 LINE = "#E5E2D9"
-AMBER = "#D9A21B"
-RED = "#C4553F"
-ACCENT = "#F2C200"  # brand yellow: used only as a thin accent line
+AMBER = "#A98F00"
+RED = "#B44B30"
+ACCENT = "#FFDE14"
 
 STATUS_COLORS = {
     "Sales with Stock Remaining": GREEN,
     "No Sales / Stock Remaining": AMBER,
     "Sold Out (Censored Demand)": RED,
-    "No Sales / Stock Unaccounted": "#7A5C8E",
-    "No Stock": "#565956",
+    "No Sales / Stock Unaccounted": WARM_GREY,
+    "No Stock": WARM_GREY,
     "Unknown Stock": WARM_GREY_LIGHT,
 }
 
@@ -164,7 +164,7 @@ _FONT = "'Nunito Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, H
 _PLOTLY_CONFIG = {"displayModeBar": False, "responsive": True}
 _PLOTLY_TEMPLATE = go.layout.Template(
     layout=go.Layout(
-        colorway=[GREEN, WARM_GREY, CHARCOAL, GREEN_MID, AMBER],
+        colorway=[INK, AMBER, WARM_GREY, GREEN, RED],
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font={"family": _FONT, "color": "#45453f", "size": 12},

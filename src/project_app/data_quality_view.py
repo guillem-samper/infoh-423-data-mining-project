@@ -13,6 +13,7 @@ import streamlit as st
 
 from dagster_data_mining.defs.data_quality import report as dq_report
 from dagster_data_mining.defs.data_quality.data_quality import CATEGORY_LABELS, category_totals
+from project_app.theme import apply_app_theme, apply_plotly_theme
 
 
 @st.cache_data(show_spinner=False)
@@ -71,6 +72,7 @@ def _render_chart(chart: dict[str, Any]) -> None:
         st.caption(chart["subtitle"])
     figure = go.Figure(json.loads(chart["figure_json"]))
     figure.update_layout(template=dq_report._PLOTLY_TEMPLATE, title=None)
+    apply_plotly_theme(figure)
     st.plotly_chart(figure, use_container_width=True)
 
 
@@ -106,8 +108,9 @@ def _render_overview(payload: dict[str, Any]) -> None:
         st.subheader(group["heading"])
         columns = st.columns(2)
         for index, card in enumerate(group["cards"]):
-            tone = {"good": "success", "watch": "warning", "alert": "error"}.get(card["tone"], "info")
-            getattr(columns[index % 2], tone)(f"**{card['title']}**\n\n{card['body']}")
+            with columns[index % 2].container(border=True):
+                st.markdown(f"**{card['title']}**")
+                st.write(card["body"])
     section = _section(payload, "Cleaning impact")
     columns = st.columns(min(4, max(1, len(payload["overview"]))))
     for index, row in enumerate(payload["overview"]):
@@ -238,6 +241,7 @@ def render_data_quality_page(output_dir: Path) -> None:
         None.
     """
     st.set_page_config(page_title="Data Quality", layout="wide")
+    apply_app_theme()
     st.title("Stream 1: Data quality")
     latest, payload = load_latest_report(output_dir)
     if latest is None:
