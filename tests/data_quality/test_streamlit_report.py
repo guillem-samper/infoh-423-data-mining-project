@@ -265,6 +265,7 @@ def test_dagster_report_asset_writes_native_snapshot_and_html_export(tmp_path, m
             "quantity": [1, 2],
             "new_price": [1.0, 2.0],
             "old_price": [2.0, 3.0],
+            "quality_marker": [None, "known"],
         }
     )
     pickup = pd.DataFrame(
@@ -311,7 +312,7 @@ def test_dagster_report_asset_writes_native_snapshot_and_html_export(tmp_path, m
         columns={"avg_new_price": "new_price", "avg_old_price": "old_price"}
     )
     clean_outputs = {
-        "clean_customers": {"data": customer, "issues": {"rows_before": 2, "rows_after": 2}},
+        "clean_customers": {"data": customer.iloc[[1]], "issues": {"rows_before": 2, "rows_after": 1}},
         "clean_pickup_orders": {"data": pickup, "issues": {"rows_before": 2, "rows_after": 2}},
         "clean_product_snapshots": {"data": snapshots, "issues": {"rows_before": 2, "rows_after": 2}},
         "clean_product_reference": {"data": reference, "issues": {"rows_before": 2, "rows_after": 2}},
@@ -340,6 +341,16 @@ def test_dagster_report_asset_writes_native_snapshot_and_html_export(tmp_path, m
     latest = json.loads((tmp_path / "reports" / "latest_run.json").read_text(encoding="utf-8"))
     assert Path(latest["streamlit_report"]) == run_dir / "streamlit_report.json"
     assert (run_dir / "data_quality_dashboard.html").is_file()
+    customer_overview = next(row for row in payload["overview"] if row["dataset"] == "prep_customers")
+    assert (customer_overview["rows_before"], customer_overview["rows_after"], customer_overview["rows_removed"]) == (2, 1, 1)
+    customer_effect = next(row for row in payload["effect"] if row["dataset"] == "Customer orders" and row["metric"] == "Units ordered")
+    assert (customer_effect["raw"], customer_effect["clean"]) == (3, 2)
+    impact = next(section for section in payload["sections"] if section["heading"] == "Cleaning impact")
+    missing_chart = next(chart for chart in impact["charts"] if chart["panel"] == "Missing data")
+    missing_traces = json.loads(missing_chart["figure_json"])["data"]
+    assert missing_traces[0]["x"][0] == "Customer orders"
+    assert missing_traces[0]["y"][0] > 0
+    assert missing_traces[1]["y"][0] == 0
     assert [section["heading"] for section in payload["sections"]] == [
         "Key findings",
         "Cleaning impact",

@@ -169,6 +169,10 @@ PRETTY_NAMES = {
     "clean_pickup_orders": "Pickup-point orders",
     "clean_product_snapshots": "Product snapshots",
     "clean_product_reference": "Product reference",
+    "prep_customers": "Customer orders",
+    "prep_pickup_orders": "Pickup-point orders",
+    "prep_product_snapshots": "Product snapshots",
+    "prep_product_reference": "Product reference",
 }
 
 _FONT = "'Nunito Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif"
@@ -477,12 +481,13 @@ def fig_missing_before_after(
 ) -> go.Figure:
     """Share of missing cells before vs after cleaning, per dataset.
 
-    ``raw_profiles`` is keyed by raw name, ``clean_profiles`` by clean name;
-    the raw twin of ``clean_x`` is ``raw_x``. Share = missing cells / all cells.
+    ``raw_profiles`` is keyed by raw name, ``clean_profiles`` by prep name;
+    the raw twin of ``prep_x`` is ``raw_x``. Share = missing cells / all cells.
     """
     labels, before, after = [], [], []
     for clean_name, prof in clean_profiles.items():
-        raw_prof = raw_profiles.get(clean_name.replace("clean_", "raw_", 1))
+        raw_name = clean_name.removeprefix("prep_").removeprefix("clean_")
+        raw_prof = raw_profiles.get(f"raw_{raw_name}")
         if raw_prof is None:
             continue
         labels.append(pretty(clean_name))
@@ -1554,7 +1559,7 @@ def cleaning_effect_table(
     rows = []
     for name, metrics in specs:
         before = metrics(raw_tables[f"raw_{name}"])
-        after = metrics(clean_tables[f"clean_{name}"])
+        after = metrics(clean_tables[f"prep_{name}"])
         for metric, raw_value in before.items():
             clean_value = after[metric]
             if "(%)" in metric:

@@ -95,7 +95,7 @@ def data_quality_dashboard(
     # --- Section 1: overview, raw vs clean -------------------------------
     overview: list[dict[str, Any]] = []
     for clean_name, clean_df in clean_tables.items():
-        raw_name = clean_name.replace("clean_", "raw_", 1)
+        raw_name = clean_name.replace("prep_", "raw_", 1)
         raw_df = raw_tables.get(raw_name)
         before = int(len(raw_df)) if raw_df is not None else int(len(clean_df))
         after = int(len(clean_df))
@@ -144,8 +144,8 @@ def data_quality_dashboard(
     total_raw = sum(r["rows_before"] for r in overview)
     total_clean = sum(r["rows_after"] for r in overview)
     total_pct = 100.0 * (total_raw - total_clean) / total_raw if total_raw else 0.0
-    n_checks = int(len(data_quality_validation))
-    n_failed = int((~data_quality_validation["passed"]).sum())
+    n_checks = int(len(report_data_quality_validation))
+    n_failed = int((~report_data_quality_validation["passed"]).sum())
     hero_items = [
             (f"{total_raw:,}", "raw rows received (4 tables)", ""),
             (
@@ -335,7 +335,7 @@ def data_quality_dashboard(
         overview,
         clean_profiles,
         issues_by_dataset,
-        data_quality_validation,
+        report_data_quality_validation,
         avail,
         avail_branch,
     )
@@ -370,12 +370,12 @@ def data_quality_dashboard(
             overview,
             clean_profiles,
             issues_by_dataset,
-            data_quality_validation,
+            report_data_quality_validation,
             avail,
             avail_branch,
         ),
         "effect": json.loads(effect.where(pd.notna(effect), None).to_json(orient="records")),
-        "validation": json.loads(data_quality_validation.to_json(orient="records")),
+        "validation": json.loads(report_data_quality_validation.to_json(orient="records")),
         "availability": {
             "product_days": len(avail),
             "branch_days": len(avail_branch),
