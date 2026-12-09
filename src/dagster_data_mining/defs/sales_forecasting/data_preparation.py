@@ -363,7 +363,7 @@ def aggregate_daily_sales(
         .reset_index(drop=True)
     )
     merged_taxonomies = _attach_taxonomy(daily_sales, reference)
-    # Enrich with bio flag from product reference.
+    # Enrich with bio flag and pack size from product reference.
     if reference is not None and "bio" in reference.columns:
         ref_key = resolve_column(
             reference, None, PRODUCT_COLUMNS, "product reference key"
@@ -380,7 +380,206 @@ def aggregate_daily_sales(
         )
     else:
         merged_taxonomies["is_bio"] = 0
+    if reference is not None and "unit_quantity" in reference.columns:
+        ref_key = resolve_column(
+            reference, None, PRODUCT_COLUMNS, "product reference key"
+        )
+        uq_map = reference[[ref_key, "unit_quantity"]].copy()
+        uq_map = uq_map.rename(columns={ref_key: "ean_code"})
+        uq_map["ean_code"] = uq_map["ean_code"].astype("string")
+        uq_map["unit_quantity"] = pd.to_numeric(
+            uq_map["unit_quantity"], errors="coerce"
+        )
+        # An EAN can appear with several pack sizes; take the mean (no
+        # conflict rejection — pack size is an attribute, not a series key).
+        uq_map = uq_map.groupby("ean_code", as_index=False)["unit_quantity"].mean()
+        merged_taxonomies = merged_taxonomies.merge(uq_map, on="ean_code", how="left")
+    else:
+        merged_taxonomies["unit_quantity"] = np.nan
     return merged_taxonomies
+
+
+def build_pickup_order_daily_features(pickup_orders: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate cleaned pickup-point orders to (date, pickup_point) features.
+
+    The pickup-orders table is a separate, much larger order stream than
+    customer_orders (EAN-level rows of quantity_ordered / n_orders / new_price
+    per order_date x pickup_point x ean_code, with ~10x the volume and ~11
+    months of extra history). Aggregated to pickup-point x date it adds
+    order-flow signal the customer-orders panel does not have. As with the
+    other same-day context features, only LAGGED versions of these columns
+    may be used as model features (the lagging happens in
+    ``add_time_features``).
+
+    Args:
+        pickup_orders (pd.DataFrame): Cleaned pickup-point orders (output of
+            the ``prep_pickup_orders`` data-quality asset).
+
+    Returns:
+        pd.DataFrame: One row per (date, pickup_point) with po_* columns.
+    """
+    df = pickup_orders.copy()
+    date_col = resolve_column(df, None, DATE_COLUMNS, "pickup-order date")
+    pickup_col = resolve_column(df, None, PICKUP_COLUMNS, "pickup point")
+    product_col = resolve_column(df, None, PRODUCT_COLUMNS, "product")
+    df["date"] = calendar_dates(df[date_col])
+    df["pickup_point"] = df[pickup_col].astype("string")
+    df["_qty"] = pd.to_numeric(
+        df["quantity_ordered"] if "quantity_ordered" in df.columns else 0,
+        errors="coerce",
+    ).fillna(0.0)
+    df["_price"] = pd.to_numeric(
+        df["new_price"] if "new_price" in df.columns else np.nan, errors="coerce"
+    )
+    df["_value"] = df["_qty"] * df["_price"]
+
+    agg: dict[str, tuple[str, str]] = {
+        "po_quantity_ordered": ("_qty", "sum"),
+        "po_n_eans": (product_col, "nunique"),
+        # mean skips NaN, so this is the mean over rows with a valid price.
+        "po_mean_price": ("_price", "mean"),
+        "po_order_value": ("_value", "sum"),
+    }
+    if "n_orders" in df.columns:
+        agg["po_n_orders"] = ("n_orders", "sum")
+
+    po_daily = df.groupby(
+        ["date", "pickup_point"], as_index=False, observed=True, dropna=False
+    ).agg(**agg)
+    return po_daily.drop(columns=[c for c in po_daily.columns if c.startswith("_")])
+
+
+def build_main_category_daily_features(daily_sales: pd.DataFrame) -> pd.DataFrame:
+    """Per (date, main_category) assortment/mix features from the order lines.
+
+    Uses the taxonomy columns attached from the product reference
+    (``is_bio``, ``unit_quantity``): how many EANs/concepts of the category
+    sold, the bio share of the category's units, and the unit-weighted mean
+    pack size of what sold. These are same-day context — only their LAGGED
+    versions are valid model features (the lagging happens in
+    ``add_time_features``), exactly like the pickup-point context features.
+
+    Args:
+        daily_sales (pd.DataFrame): Daily sales with ``ean_code``, taxonomy
+            and ``units_sold`` columns (output of ``aggregate_daily_sales``).
+
+    Returns:
+        pd.DataFrame: One row per (date, main_category) with mc_* columns.
+    """
+    df = daily_sales.dropna(subset=["main_category"]).copy()
+    df["_bio_units"] = df["units_sold"] * df["is_bio"].fillna(0)
+    uq = (
+        pd.to_numeric(df["unit_quantity"], errors="coerce")
+        if "unit_quantity" in df.columns
+        else pd.Series(np.nan, index=df.index)
+    )
+    df["_uq_weighted"] = uq * df["units_sold"]
+    df["_uq_units"] = df["units_sold"].where(uq.notna(), 0.0)
+    agg: dict[str, tuple[str, str]] = {
+        "mc_n_eans_sold": ("ean_code", "nunique"),
+        "mc_bio_units": ("_bio_units", "sum"),
+        "mc_units": ("units_sold", "sum"),
+        "mc_uq_weighted": ("_uq_weighted", "sum"),
+        "mc_uq_units": ("_uq_units", "sum"),
+    }
+    if "product_concept" in df.columns:
+        agg["mc_n_concepts_sold"] = ("product_concept", "nunique")
+    out = df.groupby(
+        ["date", "main_category"], as_index=False, observed=True, dropna=False
+    ).agg(**agg)
+    out["mc_bio_unit_share"] = out["mc_bio_units"] / out["mc_units"].replace(0, np.nan)
+    out["mc_mean_unit_qty_sold"] = out["mc_uq_weighted"] / out["mc_uq_units"].where(
+        out["mc_uq_units"] > 0
+    )
+    return out.drop(
+        columns=["mc_bio_units", "mc_units", "mc_uq_weighted", "mc_uq_units"]
+    )
+
+
+def build_main_category_static_features(reference: pd.DataFrame) -> pd.DataFrame:
+    """Static per-main-category attributes from the product reference.
+
+    Catalog size, bio share of the catalog, and mean pack size per category.
+    Reference data is known in advance, so these are valid model features
+    WITHOUT lagging (unlike the same-day mix features above).
+
+    Args:
+        reference (pd.DataFrame): Cleaned product reference.
+
+    Returns:
+        pd.DataFrame: One row per main_category with mc_* columns.
+    """
+    ref_key = resolve_column(reference, None, PRODUCT_COLUMNS, "product reference key")
+    ref = reference.copy()
+    ref["ean_code"] = ref[ref_key].astype("string")
+    ref = ref.dropna(subset=["main_category"])
+    agg: dict[str, tuple[str, str]] = {"mc_catalog_size": ("ean_code", "nunique")}
+    if "product_concept" in ref.columns:
+        agg["mc_n_concepts"] = ("product_concept", "nunique")
+    if "bio" in ref.columns:
+        ref["_is_bio"] = ref["bio"].astype(bool).fillna(False).astype("int8")
+        agg["mc_bio_catalog_share"] = ("_is_bio", "mean")
+    if "unit_quantity" in ref.columns:
+        ref["_uq"] = pd.to_numeric(ref["unit_quantity"], errors="coerce")
+        agg["mc_mean_unit_qty_catalog"] = ("_uq", "mean")
+    if "unit" in ref.columns:
+        ref["_unit"] = ref["unit"].astype("string")
+        agg["mc_pct_kg"] = ("_unit", lambda s: (s == "kg").mean())
+        agg["mc_pct_l"] = ("_unit", lambda s: (s == "l").mean())
+    out = ref.groupby("main_category", as_index=False, observed=True).agg(**agg)
+    return out.drop(columns=[c for c in out.columns if c.startswith("_")])
+
+
+def build_pickup_point_static_features(
+    pp_daily_features: pd.DataFrame, asof: pd.Timestamp | None = None
+) -> pd.DataFrame:
+    """Static per-pickup-point attributes from the daily pp features.
+
+    Unlike the reference statics, these are derived from OBSERVED HISTORY, so
+    they are only leakage-free if computed on data up to ``asof`` (the
+    training cutoff): pass the temporal-split cutoff in training/evaluation
+    and None (all history) at inference/serving time. Constant per pickup
+    point, so they are used UNLAGGED and carried into forecast rows by
+    ``model.carry_static_columns``.
+
+    Args:
+        pp_daily_features (pd.DataFrame): Output of
+            ``build_pickup_point_daily_features`` (one row per date x pickup
+            point).
+        asof (pd.Timestamp | None): If set, only rows with ``date < asof``
+            contribute.
+
+    Returns:
+        pd.DataFrame: One row per pickup_point with pp_static_* columns.
+    """
+    df = pp_daily_features
+    if asof is not None:
+        df = df.loc[df["date"] < asof]
+    if df.empty:
+        return pd.DataFrame(columns=["pickup_point"])
+    g = df.groupby("pickup_point", observed=True, dropna=False)
+    out = pd.DataFrame(
+        {
+            "pp_static_mean_daily_units": g["total_units"].mean(),
+            "pp_static_mean_daily_orders": g["n_orders"].mean()
+            if "n_orders" in df
+            else np.nan,
+            "pp_static_customers": g["n_unique_customers"].sum()
+            if "n_unique_customers" in df
+            else np.nan,
+            "pp_static_pct_evening": g["evening_order_ratio"].mean()
+            if "evening_order_ratio" in df
+            else np.nan,
+            "pp_static_pct_regular": g["regular_client_ratio"].mean()
+            if "regular_client_ratio" in df
+            else np.nan,
+            "pp_static_mean_discount": g["mean_discount_pct"].mean()
+            if "mean_discount_pct" in df
+            else np.nan,
+            "pp_static_age_days": (df["date"].max() - g["date"].min()).dt.days,
+        }
+    ).reset_index()
+    return out
 
 
 def build_daily_supply_features(snapshots: pd.DataFrame) -> pd.DataFrame:
@@ -504,3 +703,100 @@ def build_daily_panel(
         .sort_values([*dimensions, "date"])
         .reset_index(drop=True)
     )
+
+
+CONCEPT_LOOKBACK_DAYS = settings.forecasting.concept_lookback_days
+
+
+def prepare_grain_features(
+    daily_sales: pd.DataFrame,
+    pp_features: pd.DataFrame | None,
+    supply_features: pd.DataFrame | None,
+    grain: str,
+    dimensions: list[str],
+    *,
+    po_features: pd.DataFrame | None = None,
+    taxonomy_static: pd.DataFrame | None = None,
+    pp_static: pd.DataFrame | None = None,
+    concept_lookback_days: int = CONCEPT_LOOKBACK_DAYS,
+    max_rows: int = MAX_PANEL_ROWS,
+) -> pd.DataFrame:
+    """Build the featured panel for one grain — the SINGLE preparation path.
+
+    Shared by training (``forecast_evaluation``) and inference
+    (``forecast_inference``) so both always see identical features: uploading
+    new raw data and re-materializing the upstream assets is enough, there is
+    no separate inference preparation to drift out of sync.
+
+    Steps: optional concept-lookback window (``pickup_point_product_concept``
+    only) -> daily aggregation to the grain -> dense panel -> merge
+    pickup-point daily features (when the grain has a pickup_point dimension)
+    -> merge pickup-order daily features (same condition, when available)
+    -> merge main-category mix features (when the grain has a main_category
+    dimension) + static per-category reference attributes (when available)
+    -> merge static per-pickup-point attributes (when available)
+    -> merge day-level supply features -> time features.
+
+    Raises:
+        PanelSizeLimitError: If the dense panel would exceed ``max_rows``.
+    """
+    from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
+        add_time_features,
+    )
+
+    level_sales = daily_sales
+    if grain == "pickup_point_product_concept":
+        recent_cutoff = daily_sales["date"].max() - pd.Timedelta(
+            days=concept_lookback_days - 1
+        )
+        level_sales = daily_sales.loc[daily_sales["date"] >= recent_cutoff]
+
+    daily = level_sales.groupby(
+        ["date", *dimensions],
+        as_index=False,
+        observed=True,
+        dropna=False,
+    ).agg(units_sold=("units_sold", "sum"))
+
+    # Rows with a missing series key (e.g. products with no main_category)
+    # would form a "nan" series — every grain needs a known series, drop them.
+    null_key = daily[dimensions].isna().any(axis=1)
+    if null_key.any():
+        per_dim = {d: int(daily[d].isna().sum()) for d in dimensions}
+        logger.info(
+            "[%s] dropping %d aggregated rows with a missing series key %s",
+            grain,
+            int(null_key.sum()),
+            per_dim,
+        )
+        daily = daily.loc[~null_key]
+
+    panel = build_daily_panel(daily, dimensions, max_rows=max_rows)
+
+    # Business-context features (orders, discounts, expiry urgency, ...)
+    # merged on date + pickup_point — only for grains with that dimension.
+    if "pickup_point" in dimensions and pp_features is not None:
+        panel = panel.merge(pp_features, on=["date", "pickup_point"], how="left")
+    # Pickup-order stream features (po_* from the pickup-orders table), same
+    # merge keys — lagged downstream like every other same-day context column.
+    if "pickup_point" in dimensions and po_features is not None:
+        panel = panel.merge(po_features, on=["date", "pickup_point"], how="left")
+    # Main-category mix features (mc_* same-day context from the reference
+    # taxonomy, lagged downstream) + static per-category reference attributes
+    # (known in advance, used unlagged).
+    if "main_category" in dimensions:
+        panel = panel.merge(
+            build_main_category_daily_features(level_sales),
+            on=["date", "main_category"],
+            how="left",
+        )
+        if taxonomy_static is not None:
+            panel = panel.merge(taxonomy_static, on="main_category", how="left")
+    # Static per-pickup-point attributes (constant per series, used unlagged).
+    if "pickup_point" in dimensions and pp_static is not None:
+        panel = panel.merge(pp_static, on="pickup_point", how="left")
+    # Day-level supply features (from snapshots) merged on date.
+    if supply_features is not None:
+        panel = panel.merge(supply_features, on="date", how="left")
+
+    return add_time_features(panel, dimensions)
