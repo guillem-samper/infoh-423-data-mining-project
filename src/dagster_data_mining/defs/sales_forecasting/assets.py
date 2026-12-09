@@ -1,16 +1,16 @@
 """Dagster assets for the daily sales-forecasting pipeline.
 
 Each asset mirrors one stage of ``pipeline.run_forecast_pipeline`` and takes
-its inputs from the data-quality assets (``clean_customers``,
-``clean_product_reference``, ``clean_product_snapshots``), so the forecasting
+its inputs from the data-quality assets (``prep_customers``,
+``prep_product_reference``, ``prep_product_snapshots``), so the forecasting
 branch never reads raw files directly.
 
 Asset graph:
 
-    clean_customers ─────────────────────► forecast_order_lines ──┐
-    clean_product_reference ─► forecast_daily_sales ─────────────┼─► forecast_evaluation ─► forecast_run_outputs
-    clean_product_snapshots ──────────────────────────────────────┘         ▲
-                                                              forecast_daily_sales ──┘
+    prep_customers ─────────────────────► prep_order_lines ──┐
+    prep_product_reference ─► prep_daily_sales ─────────────┼─► train_forecast ─► report_forecast_run
+    prep_product_snapshots ──────────────────────────────────────┘         ▲
+                                                              prep_daily_sales ──┘
 
 Transformations that could live in the data-quality step (order-line
 validation, daily aggregation) stay here on purpose so the changes remain
@@ -34,6 +34,9 @@ from dagster_data_mining.defs.sales_forecasting.data_preparation import (
     PanelSizeLimitError,
     aggregate_daily_sales,
     build_daily_supply_features,
+    build_main_category_static_features,
+    build_pickup_order_daily_features,
+    build_pickup_point_static_features,
     build_pickup_point_daily_features,
     make_discount_summary,
     prepare_grain_features,
@@ -41,8 +44,10 @@ from dagster_data_mining.defs.sales_forecasting.data_preparation import (
 )
 from dagster_data_mining.defs.sales_forecasting.hyperparameter_search import (
     _write_json_atomic,
+    find_auto_resume_trials,
     find_resume_trials,
     format_duration,
+    hpo_config_fingerprint,
     load_resume_rows,
     search_grain,
 )
@@ -51,11 +56,18 @@ from dagster_data_mining.defs.sales_forecasting.data_summaries import (
     make_top_status_summary,
 )
 from dagster_data_mining.defs.sales_forecasting.model import (
-    NUMERIC_FEATURES,
+    MODEL_FEATURES,
+    compute_temporal_cutoff,
     evaluate_grain,
     iter_final_model_views,
 )
 from dagster_data_mining.defs.sales_forecasting.model_store import save_model_version
+from dagster_data_mining.defs.sales_forecasting.mpl_viz import (
+    mpl_feature_importance_figure,
+    mpl_series_prediction_figure,
+    mpl_test_predictions_figure,
+    mpl_wape_figure,
+)
 from dagster_data_mining.defs.sales_forecasting.visualization import (
     build_feature_importance_figure,
     build_model_figures,
@@ -187,27 +199,27 @@ def _save_csv(
     logger.info("Saved %s (%d rows)", output_path, len(df))
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="prep_order_lines", group_name="sales_forecasting")
 def forecast_order_lines(
     context: AssetExecutionContext,
-    clean_customers: dict[str, Any],
+    prep_customers: dict[str, Any],
 ) -> Output[pd.DataFrame]:
     """Validate cleaned customer orders into canonical forecast order lines.
 
     Re-applies the forecasting-branch validation rules on top of
-    ``clean_customers`` (idempotent) and produces the audit counts.
+    ``prep_customers`` (idempotent) and produces the audit counts.
 
     Args:
-        clean_customers (dict): Output of the ``clean_customers`` asset ({"data", "issues"})
+        prep_customers (dict): Output of the ``prep_customers`` asset ({"data", "issues"})
             data-quality asset.
 
     Returns:
         Output[pd.DataFrame]: Valid order lines plus audit metadata.
     """
     context.log.info(
-        "Preparing forecast order lines from %d rows", len(clean_customers["data"])
+        "Preparing forecast order lines from %d rows", len(prep_customers["data"])
     )
-    lines, audit = prepare_order_lines(clean_customers["data"])
+    lines, audit = prepare_order_lines(prep_customers["data"])
     if lines.empty:
         raise ValueError("No valid order lines remain after validation.")
 
@@ -231,38 +243,48 @@ def forecast_order_lines(
     )
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="prep_daily_sales", group_name="sales_forecasting")
 def forecast_daily_sales(
     context: AssetExecutionContext,
-    forecast_order_lines: pd.DataFrame,
-    clean_product_reference: dict[str, Any],
+    prep_order_lines: pd.DataFrame,
+    prep_product_reference: dict[str, Any],
+    prep_pickup_orders: dict[str, Any],
 ) -> Output[dict[str, pd.DataFrame]]:
     """Aggregate validated order lines to daily sales per pickup point/product.
 
     Enriches with product taxonomy (concept, main category) from the cleaned
     product reference so downstream grains can group by taxonomy. Also
     computes pickup-point x date business features (orders, baskets,
-    discounts, expiry urgency) for the model.
+    discounts, expiry urgency) for the model, plus the po_* features from
+    the separate pickup-orders stream (``prep_pickup_orders``).
 
     Args:
-        forecast_order_lines (pd.DataFrame): Output of ``forecast_order_lines``.
-        clean_product_reference (dict): Output of the
-            ``clean_product_reference`` data-quality asset.
+        prep_order_lines (pd.DataFrame): Output of ``prep_order_lines``.
+        prep_product_reference (dict): Output of the
+            ``prep_product_reference`` data-quality asset.
+        prep_pickup_orders (dict): Output of the ``prep_pickup_orders``
+            data-quality asset.
 
     Returns:
-        Output[dict]: {"daily_sales": ..., "pp_daily_features": ...}.
+        Output[dict]: {"daily_sales": ..., "pp_daily_features": ...,
+        "po_daily_features": ..., "category_static_features": ...}.
     """
-    context.log.info(
-        "Building daily sales from %d order lines", len(forecast_order_lines)
-    )
+    context.log.info("Building daily sales from %d order lines", len(prep_order_lines))
     daily_sales = aggregate_daily_sales(
-        forecast_order_lines, clean_product_reference["data"]
+        prep_order_lines, prep_product_reference["data"]
     )
-    pp_features = build_pickup_point_daily_features(forecast_order_lines)
+    pp_features = build_pickup_point_daily_features(prep_order_lines)
+    po_features = build_pickup_order_daily_features(prep_pickup_orders["data"])
+    category_static = build_main_category_static_features(
+        prep_product_reference["data"]
+    )
     context.log.info(
-        "Daily sales: %d rows | pickup-point daily features: %d rows",
+        "Daily sales: %d rows | pickup-point daily features: %d rows | "
+        "pickup-order daily features: %d rows | category static features: %d rows",
         len(daily_sales),
         len(pp_features),
+        len(po_features),
+        len(category_static),
     )
 
     stamp = _run_stamp(context)
@@ -272,15 +294,26 @@ def forecast_daily_sales(
     _save_parquet(
         pp_features, "pickup_point_daily_features.parquet", context, stamp=stamp
     )
+    _save_parquet(
+        po_features, "pickup_order_daily_features.parquet", context, stamp=stamp
+    )
+    _save_parquet(
+        category_static, "main_category_static_features.parquet", context, stamp=stamp
+    )
     _save_csv(
-        make_discount_summary(forecast_order_lines),
+        make_discount_summary(prep_order_lines),
         "discount_summary.csv",
         context,
         stamp=stamp,
     )
 
     return Output(
-        value={"daily_sales": daily_sales, "pp_daily_features": pp_features},
+        value={
+            "daily_sales": daily_sales,
+            "pp_daily_features": pp_features,
+            "po_daily_features": po_features,
+            "category_static_features": category_static,
+        },
         metadata={
             "daily_sales_rows": int(len(daily_sales)),
             "pickup_points": int(daily_sales["pickup_point"].nunique()),
@@ -289,14 +322,16 @@ def forecast_daily_sales(
             "has_main_category": "main_category" in daily_sales.columns,
             "has_product_concept": "product_concept" in daily_sales.columns,
             "pp_feature_rows": int(len(pp_features)),
+            "po_feature_rows": int(len(po_features)),
+            "category_static_rows": int(len(category_static)),
         },
     )
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="prep_supply_features", group_name="sales_forecasting")
 def forecast_daily_supply_features(
     context: AssetExecutionContext,
-    clean_product_snapshots: dict[str, Any],
+    prep_product_snapshots: dict[str, Any],
 ) -> Output[pd.DataFrame]:
     """Compute day-level supply/availability features from cleaned snapshots.
 
@@ -305,13 +340,13 @@ def forecast_daily_supply_features(
     every grain's forecast panel on ``date``.
 
     Args:
-        clean_product_snapshots (dict): Output of the
-            ``clean_product_snapshots`` data-quality asset.
+        prep_product_snapshots (dict): Output of the
+            ``prep_product_snapshots`` data-quality asset.
 
     Returns:
         Output[pd.DataFrame]: One row per date with supply feature columns.
     """
-    features = build_daily_supply_features(clean_product_snapshots["data"])
+    features = build_daily_supply_features(prep_product_snapshots["data"])
     context.log.info("Daily supply features: %d days", len(features))
     _save_parquet(features, "daily_supply_features.parquet", context)
     return Output(
@@ -417,7 +452,7 @@ def _save_grain_model(
             "feature_lags": settings.feature_engineering.feature_lags,
             "rolling_windows": settings.feature_engineering.rolling_windows,
             "concept_lookback_days": settings.forecasting.concept_lookback_days,
-            "numeric_features": list(NUMERIC_FEATURES),
+            "numeric_features": list(MODEL_FEATURES),
         },
         "library_versions": {
             "python": platform.python_version(),
@@ -445,11 +480,11 @@ def _save_grain_model(
     return {"grain": grain, "saved": True, **pointer}
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="train_forecast", group_name="sales_forecasting")
 def forecast_evaluation(
     context: AssetExecutionContext,
-    forecast_daily_sales: dict[str, pd.DataFrame],
-    forecast_daily_supply_features: pd.DataFrame,
+    prep_daily_sales: dict[str, pd.DataFrame],
+    prep_supply_features: pd.DataFrame,
 ) -> Output[dict[str, Any]]:
     """Run the forecast recipe once per configured grain.
 
@@ -460,16 +495,24 @@ def forecast_evaluation(
     (orders, discounts, expiry urgency) are merged into each grain's panel.
 
     Args:
-        forecast_daily_sales (dict): Output of ``forecast_daily_sales`` with
+        prep_daily_sales (dict): Output of ``prep_daily_sales`` with
             keys ``daily_sales`` and ``pp_daily_features``.
 
     Returns:
         Output[dict]: Evaluation results (predictions, forecasts, metrics,
         audits, skipped levels, figures, scopes).
     """
-    daily_sales = forecast_daily_sales["daily_sales"]
-    pp_features = forecast_daily_sales["pp_daily_features"]
-    supply_features = forecast_daily_supply_features
+    daily_sales = prep_daily_sales["daily_sales"]
+    pp_features = prep_daily_sales["pp_daily_features"]
+    po_features = prep_daily_sales.get("po_daily_features")
+    taxonomy_static = prep_daily_sales.get("category_static_features")
+    supply_features = prep_supply_features
+    # History-derived per-point statics are computed on the TRAINING window
+    # only (asof = temporal cutoff) so they never leak holdout information.
+    statics_asof = compute_temporal_cutoff(
+        daily_sales["date"], settings.forecasting.holdout_days
+    )
+    pp_static = build_pickup_point_static_features(pp_features, asof=statics_asof)
     run_stamp = _run_stamp(context)
     context.log.info(
         "Run timestamp: %s (run_id: %s)",
@@ -483,6 +526,17 @@ def forecast_evaluation(
         )
     context.log.info("Model: point-estimate XGBoost (count:poisson)")
     scopes = _resolve_scopes(daily_sales)
+    if not scopes:
+        # models_to_train = [] means "no regressor this run" (classification is
+        # the default output) — skip cleanly instead of failing downstream.
+        context.log.info(
+            "models_to_train is empty — no regressor trained; "
+            "demand classification is the active output."
+        )
+        return Output(
+            value={"skipped": "model.models_to_train is empty", "grains": {}},
+            metadata={"skipped": "model.models_to_train is empty"},
+        )
     context.log.info("Evaluating %d grains: %s", len(scopes), [g for g, _ in scopes])
 
     all_predictions: list[pd.DataFrame] = []
@@ -491,6 +545,8 @@ def forecast_evaluation(
     # (grain, file stem, figure); stems follow the figures/ naming convention:
     # test_predictions_<grain>__<model>.html / feature_importance_<grain>__<model>.html
     all_figures: list[tuple[str, str, Any]] = []
+    # (grain, stem, matplotlib Figure) — saved as PNG by report_forecast_run
+    mpl_figures: list[tuple[str, str, Any]] = []
     all_audits: list[dict[str, Any]] = []
     skipped_levels: list[dict[str, str]] = []
 
@@ -506,6 +562,9 @@ def forecast_evaluation(
                 supply_features,
                 grain,
                 dimensions,
+                po_features=po_features,
+                taxonomy_static=taxonomy_static,
+                pp_static=pp_static,
                 concept_lookback_days=CONCEPT_LOOKBACK_DAYS,
                 max_rows=settings.forecasting.max_rows_panel,
             )
@@ -539,6 +598,45 @@ def forecast_evaluation(
         for model_label, fig in build_model_figures(predictions, grain, dimensions):
             all_figures.append(
                 (grain, _figure_stem("test_predictions", grain, model_label), fig)
+            )
+        # Matplotlib PNG figures: pooled holdout time series + one figure per
+        # individual series (every pickup point) for the configured grains.
+        try:
+            model_label = "xgboost" if "xgboost" in predictions.columns else None
+            if model_label is not None:
+                mpl_figures.append(
+                    (
+                        grain,
+                        _figure_stem("test_predictions", grain, model_label, "png"),
+                        mpl_test_predictions_figure(
+                            predictions, grain, dimensions, model_label
+                        ),
+                    )
+                )
+                if grain in settings.forecasting.per_series_figure_grains:
+                    for key, grp in predictions.groupby(
+                        dimensions, observed=True, dropna=False
+                    ):
+                        label = (
+                            key
+                            if isinstance(key, str)
+                            else " | ".join(str(k) for k in key)
+                        )
+                        safe = _figure_stem(str(label))[-120:]
+                        mpl_figures.append(
+                            (
+                                grain,
+                                _figure_stem(
+                                    "test_predictions_series", grain, safe, "png"
+                                ),
+                                mpl_series_prediction_figure(
+                                    grp, label, grain, model_label
+                                ),
+                            )
+                        )
+        except Exception:
+            context.log.warning(
+                "[%s] matplotlib figures failed; skipping", grain, exc_info=True
             )
         # One time-series figure PER INDIVIDUAL SERIES for the configured
         # grains (e.g. every pickup point) — full per-series rows are already
@@ -602,6 +700,27 @@ def forecast_evaluation(
                     all_figures.append(
                         (grain, _figure_stem("feature_importance", grain, label), fig)
                     )
+                    # Matplotlib PNG twin (gain-based, fast) of the same view.
+                    try:
+                        mpl_figures.append(
+                            (
+                                grain,
+                                _figure_stem("feature_importance", grain, label, "png"),
+                                mpl_feature_importance_figure(
+                                    sub_model,
+                                    label,
+                                    grain,
+                                    top_n=settings.forecasting.figures_top_features,
+                                ),
+                            )
+                        )
+                    except Exception:
+                        context.log.warning(
+                            "[%s] mpl feature-importance failed for %s; skipping",
+                            grain,
+                            label,
+                            exc_info=True,
+                        )
         except Exception:
             context.log.warning(
                 "[%s] feature-importance figure failed; skipping", grain, exc_info=True
@@ -610,11 +729,22 @@ def forecast_evaluation(
     if not all_predictions:
         raise RuntimeError("No forecast levels fit within the daily panel row limit.")
 
+    # WAPE per (grain, model) as a matplotlib PNG bar chart.
+    try:
+        metrics_frame_all = pd.DataFrame(all_metrics)
+        if {"model", "grain", "wape"}.issubset(metrics_frame_all.columns):
+            mpl_figures.append(
+                ("all", "wape_by_model_png", mpl_wape_figure(metrics_frame_all))
+            )
+    except Exception:
+        context.log.warning("WAPE matplotlib figure failed; skipping", exc_info=True)
+
     result = {
         "predictions": pd.concat(all_predictions, ignore_index=True),
         "forecasts": pd.concat(all_forecasts, ignore_index=True),
         "metrics": pd.DataFrame(all_metrics),
         "figures": all_figures,
+        "mpl_figures": mpl_figures,
         "audits": all_audits,
         "skipped_levels": skipped_levels,
         "scopes": scopes,
@@ -642,12 +772,12 @@ def forecast_evaluation(
     )
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="report_forecast_run", group_name="sales_forecasting")
 def forecast_run_outputs(
     context: AssetExecutionContext,
-    forecast_evaluation: dict[str, Any],
-    forecast_daily_sales: dict[str, pd.DataFrame],
-    clean_product_snapshots: dict[str, Any],
+    train_forecast: dict[str, Any],
+    prep_daily_sales: dict[str, pd.DataFrame],
+    prep_product_snapshots: dict[str, Any],
 ) -> Output[dict[str, Any]]:
     """Write the run's output tables, charts, summaries, and audit JSON.
 
@@ -656,19 +786,28 @@ def forecast_run_outputs(
     configured output directory.
 
     Args:
-        forecast_evaluation (dict): Output of ``forecast_evaluation``.
-        forecast_daily_sales (dict): Output of ``forecast_daily_sales`` with
+        train_forecast (dict): Output of ``train_forecast``.
+        prep_daily_sales (dict): Output of ``prep_daily_sales`` with
             ``daily_sales`` (for date-range audit keys).
-        clean_product_snapshots (dict): Output of the
-            ``clean_product_snapshots`` data-quality asset, used for the
+        prep_product_snapshots (dict): Output of the
+            ``prep_product_snapshots`` data-quality asset, used for the
             descriptive sell-through summary.
 
     Returns:
         Output[dict]: The run audit summary.
     """
     output_dir = _output_dir(context)
-    eval_result = forecast_evaluation
-    daily_sales = forecast_daily_sales["daily_sales"]
+    eval_result = train_forecast
+    if "skipped" in eval_result:
+        context.log.info(
+            "[report] train_forecast skipped (%s) — nothing to report",
+            eval_result["skipped"],
+        )
+        return Output(
+            value={"skipped": eval_result["skipped"]},
+            metadata={"skipped": eval_result["skipped"]},
+        )
+    daily_sales = prep_daily_sales["daily_sales"]
     run_timestamp = eval_result["run_timestamp"]
     run_id = eval_result["run_id"]
 
@@ -706,10 +845,17 @@ def forecast_run_outputs(
         figure_paths.append(str(figure_path))
         context.log.info("[%s] wrote figure %s", grain, figure_path)
 
+    # Matplotlib figures -> PNG (light, fast to render and to review).
+    for grain, stem, fig in eval_result.get("mpl_figures", []):
+        figure_path = figures_dir / f"{stem}.png"
+        fig.savefig(figure_path, dpi=110, bbox_inches="tight")
+        figure_paths.append(str(figure_path))
+        context.log.info("[%s] wrote figure %s", grain, figure_path)
+
     # Descriptive snapshot summaries (side analysis, not model features).
     stamp = {"run_timestamp": run_timestamp, "run_id": run_id}
     _save_csv(
-        make_snapshot_sellthrough_summary(clean_product_snapshots["data"]),
+        make_snapshot_sellthrough_summary(prep_product_snapshots["data"]),
         "availability_discount_summary.csv",
         context,
         stamp=stamp,
@@ -718,7 +864,7 @@ def forecast_run_outputs(
     if product_top_path is not None and Path(product_top_path).exists():
         product_top = pd.read_parquet(product_top_path)
         _save_csv(
-            make_top_status_summary(clean_product_snapshots, product_top),
+            make_top_status_summary(prep_product_snapshots, product_top),
             "top_status_summary.csv",
             context,
             stamp=stamp,
@@ -782,6 +928,9 @@ def _resolve_scopes(
         list(settings.model.models_to_train) if labels is None else list(labels)
     )
     candidates: list[tuple[str, list[str]]] = [("pickup_point", ["pickup_point"])]
+    # Same pickup_point series, but ONE model per pickup point instead of a
+    # single pooled model (see model.PER_SERIES_GRAINS).
+    candidates.append(("pickup_point_per_series", ["pickup_point"]))
     if "main_category" in daily_sales.columns:
         candidates.append(
             ("pickup_point_main_category", ["pickup_point", "main_category"])
@@ -814,7 +963,10 @@ def _resolve_scopes(
         logger.info("Deselected by models_to_train config: %s", deselected)
 
     scopes = [c for c in candidates if c[0] in models_to_train]
-    if not scopes:
+    if not scopes and models_to_train:
+        # An EXPLICITLY EMPTY models_to_train means "train no regressor" (the
+        # default now that classification is the primary output); only fall
+        # back to all grains when a non-empty list matched nothing.
         logger.warning(
             "None of models_to_train=%s matched the available grains %s; "
             "falling back to all available grains.",
@@ -825,11 +977,11 @@ def _resolve_scopes(
     return scopes
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="hpo_forecast", group_name="sales_forecasting")
 def forecast_hyperparameter_search(
     context: AssetExecutionContext,
-    forecast_daily_sales: dict[str, pd.DataFrame],
-    forecast_daily_supply_features: pd.DataFrame,
+    prep_daily_sales: dict[str, pd.DataFrame],
+    prep_supply_features: pd.DataFrame,
 ) -> Output[dict[str, Any]]:
     """Run the overnight hyperparameter search over XGBoost parameters.
 
@@ -844,9 +996,9 @@ def forecast_hyperparameter_search(
     materialize this asset to run the search.
 
     Args:
-        forecast_daily_sales (dict): Output of ``forecast_daily_sales``.
-        forecast_daily_supply_features (pd.DataFrame): Output of
-            ``forecast_daily_supply_features``.
+        prep_daily_sales (dict): Output of ``prep_daily_sales``.
+        prep_supply_features (pd.DataFrame): Output of
+            ``prep_supply_features``.
 
     Returns:
         Output[dict]: {"trials": DataFrame, "best_params": dict}.
@@ -862,9 +1014,16 @@ def forecast_hyperparameter_search(
             metadata={"enabled": False, "reason": "disabled in config"},
         )
 
-    daily_sales = forecast_daily_sales["daily_sales"]
-    pp_features = forecast_daily_sales["pp_daily_features"]
-    supply = forecast_daily_supply_features
+    daily_sales = prep_daily_sales["daily_sales"]
+    pp_features = prep_daily_sales["pp_daily_features"]
+    po_features = prep_daily_sales.get("po_daily_features")
+    taxonomy_static = prep_daily_sales.get("category_static_features")
+    supply = prep_supply_features
+    # Same leakage-free as-of rule as training: statics from the training window.
+    statics_asof = compute_temporal_cutoff(
+        daily_sales["date"], settings.forecasting.holdout_days
+    )
+    pp_static = build_pickup_point_static_features(pp_features, asof=statics_asof)
     run_stamp = _run_stamp(context)
 
     n_combos = 1
@@ -920,6 +1079,17 @@ def forecast_hyperparameter_search(
         grain_dirs = {g: output_dir / g for g, _ in scopes}
     for gdir in grain_dirs.values():
         gdir.mkdir(parents=True, exist_ok=True)
+    # Persist the config fingerprint at the START of the run so a later run
+    # with auto_resume can tell whether this interrupted run is interchangeable
+    # (same search) and reuse its completed trials instead of starting over.
+    hpo_fp = {
+        "run_id": run_stamp["run_id"],
+        "run_timestamp": run_stamp["run_timestamp"],
+        "config": hpo_config_fingerprint(),
+    }
+    for gdir in grain_dirs.values():
+        _write_json_atomic(hpo_fp, gdir / "hpo_config.json")
+    _write_json_atomic(hpo_fp, output_dir / "hpo_config.json")
     t0 = time.perf_counter()
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     context.log.info(
@@ -958,6 +1128,29 @@ def forecast_hyperparameter_search(
                 "hyperparameter_search.resume_from_dir=%s matched no trials.jsonl "
                 "under %s; starting fresh",
                 hps.resume_from_dir,
+                runs_root,
+            )
+    elif hps.auto_resume:
+        # Automatic resume: reuse the most recent interrupted run whose stored
+        # config fingerprint matches the current config exactly; otherwise fresh.
+        jsonl_files = find_auto_resume_trials(runs_root)
+        if jsonl_files:
+            resume_rows = {}
+            for tj in jsonl_files:
+                resume_rows.update(load_resume_rows(tj.parent))
+            context.log.info(
+                "Auto-resume: %d completed trials loaded from %d trials.jsonl "
+                "in the most recent interrupted run with a matching config "
+                "(run folder %s) — matching (grain, mode, params, quick_mode) "
+                "trials will be reused, not refitted",
+                len(resume_rows),
+                len(jsonl_files),
+                jsonl_files[0].parent.name,
+            )
+        else:
+            context.log.info(
+                "Auto-resume: no interrupted run with a matching config found "
+                "under %s; starting fresh",
                 runs_root,
             )
 
@@ -1009,6 +1202,9 @@ def forecast_hyperparameter_search(
             supply,
             grain,
             dimensions,
+            po_features=po_features,
+            taxonomy_static=taxonomy_static,
+            pp_static=pp_static,
             progress_dir=grain_dirs[grain],  # grain-first: runs/<grain>/<run>/
             log=context.log,
             on_trial=_on_trial,

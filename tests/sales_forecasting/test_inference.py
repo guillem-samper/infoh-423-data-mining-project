@@ -24,7 +24,9 @@ def _daily_sales(days: int = 40, pps: tuple[str, ...] = ("A", "B")) -> pd.DataFr
     rows = []
     for pp in pps:
         for i, d in enumerate(dates):
-            rows.append({"date": d, "pickup_point": pp, "units_sold": float((i % 7) + 1)})
+            rows.append(
+                {"date": d, "pickup_point": pp, "units_sold": float((i % 7) + 1)}
+            )
     return pd.DataFrame(rows)
 
 
@@ -46,11 +48,15 @@ def _real_payload(featured: pd.DataFrame, dimensions: list[str]) -> dict:
 class PredictPeriodTests(unittest.TestCase):
     def test_recursive_horizon_shape_and_dates(self):
         daily = _daily_sales()
-        featured = prepare_grain_features(daily, None, None, "pickup_point", ["pickup_point"])
+        featured = prepare_grain_features(
+            daily, None, None, "pickup_point", ["pickup_point"]
+        )
         payload = _real_payload(featured, ["pickup_point"])
         end = featured["date"].max()
 
-        preds = predict_period(featured, ["pickup_point"], payload, horizon_days=5, end_date=end)
+        preds = predict_period(
+            featured, ["pickup_point"], payload, horizon_days=5, end_date=end
+        )
 
         self.assertEqual(len(preds), 5 * 2)  # 5 days x 2 pickup points
         self.assertEqual(
@@ -62,11 +68,12 @@ class PredictPeriodTests(unittest.TestCase):
         self.assertTrue(np.isfinite(preds["forecast_xgboost"]).all())
 
 
-
 class SaveLoadPredictTests(unittest.TestCase):
     def test_saved_model_survives_roundtrip_and_predicts(self):
         daily = _daily_sales()
-        featured = prepare_grain_features(daily, None, None, "pickup_point", ["pickup_point"])
+        featured = prepare_grain_features(
+            daily, None, None, "pickup_point", ["pickup_point"]
+        )
         payload = _real_payload(featured, ["pickup_point"])
         metadata = {
             "grain": "pickup_point",
@@ -80,11 +87,16 @@ class SaveLoadPredictTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             save_model_version(
-                Path(tmp), "pickup_point",
-                run_timestamp="2026-12-02T09:00:00+00:00", run_id="deadbeef00",
-                payload=payload, metadata=metadata,
+                Path(tmp),
+                "pickup_point",
+                run_timestamp="2026-12-02T09:00:00+00:00",
+                run_id="deadbeef00",
+                payload=payload,
+                metadata=metadata,
             )
-            loaded_payload, loaded_meta = load_model(Path(tmp), "pickup_point", "latest")
+            loaded_payload, loaded_meta = load_model(
+                Path(tmp), "pickup_point", "latest"
+            )
             end = featured["date"].max()
             preds = predict_period(
                 featured, ["pickup_point"], loaded_payload, horizon_days=2, end_date=end
@@ -92,8 +104,10 @@ class SaveLoadPredictTests(unittest.TestCase):
             self.assertEqual(len(preds), 2 * 2)
             self.assertEqual(loaded_meta["version"], "2026-12-02_09-00-00_deadbeef")
             # feature list stored in metadata matches what the model expects
-            self.assertEqual(list(loaded_payload["targets"]["point"]["model"].feature_names_in_),
-                             loaded_meta["features"])
+            self.assertEqual(
+                list(loaded_payload["targets"]["point"]["model"].feature_names_in_),
+                loaded_meta["features"],
+            )
 
 
 if __name__ == "__main__":

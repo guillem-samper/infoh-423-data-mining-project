@@ -8,12 +8,15 @@ from xgboost import XGBRegressor
 
 from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
     add_time_features,
+    all_model_features,
 )
 from dagster_data_mining.load_config import settings
 
 logger = logging.getLogger(__name__)
 
-NUMERIC_FEATURES = settings.feature_engineering.numeric_features
+# Default model feature list: the configured numeric features plus their
+# 24h-lagged copies (see feature_engineering.lag24h_feature_names).
+MODEL_FEATURES = all_model_features()
 QUICK_MODE = settings.forecasting.quick_mode
 
 # Grains that train ONE model per series value instead of a single pooled
@@ -23,6 +26,7 @@ QUICK_MODE = settings.forecasting.quick_mode
 # [model].available_models (config.toml) and get a scope in
 # assets._resolve_scopes.
 PER_SERIES_GRAINS: dict[str, list[str]] = {
+    "pickup_point_per_series": ["pickup_point"],
     "main_category_per_series": ["main_category"],
 }
 
@@ -54,12 +58,17 @@ class PerSeriesXGBRegressor:
         series_dimensions: list[str],
         models: dict[str, XGBRegressor],
         feature_names: list[str],
+        fallback_model: Any = None,
     ) -> None:
         self.series_dimensions = list(series_dimensions)
         self.models = dict(models)
         self.feature_names_in_ = np.asarray(feature_names, dtype=object)
-        # Fallback for series never seen at training time (e.g. a new category
-        # in the inference input): the model of the largest training series.
+        # Fallback for series without their own model — short-history series
+        # (below per_series_min_train_days) or series never seen at training
+        # time. When set, this is the POOLED model (trained with the series
+        # dimension as a categorical feature), which borrows strength across
+        # all series; otherwise the model of the largest training series.
+        self.fallback_model = fallback_model
         self.default_model = next(iter(self.models.values()))
 
     def series_keys(self, frame: pd.DataFrame) -> pd.Series:
@@ -70,8 +79,12 @@ class PerSeriesXGBRegressor:
         return frame[dims].astype("string").fillna("Unknown").agg("|".join, axis=1)
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
-        """Predict row-wise, routing each row to its series' model."""
-        Xf = X.reindex(columns=list(self.feature_names_in_))
+        """Predict row-wise, routing each row to its series' model.
+
+        Rows whose series has no dedicated model (short history below
+        ``per_series_min_train_days``, or unseen at training time) go to the
+        pooled ``fallback_model`` when set, else to the largest-series model.
+        """
         keys = self.series_keys(X)
         out = np.full(len(X), np.nan, dtype="float64")
         warned = False
@@ -81,13 +94,23 @@ class PerSeriesXGBRegressor:
             if model is None:
                 if not warned:
                     logger.warning(
-                        "[per-series] unseen series %r at predict time; using "
-                        "the default (largest-series) model",
+                        "[per-series] series %r has no dedicated model at "
+                        "predict time; using the %s",
                         key,
+                        "pooled fallback model"
+                        if self.fallback_model is not None
+                        else "default (largest-series) model",
                     )
                     warned = True
-                model = self.default_model
-            out[mask] = model.predict(Xf.iloc[mask])
+                model = (
+                    self.fallback_model
+                    if self.fallback_model is not None
+                    else self.default_model
+                )
+            # The fallback is trained WITH the series dimension as a feature,
+            # so it needs its own feature schema.
+            feats = list(getattr(model, "feature_names_in_", self.feature_names_in_))
+            out[mask] = model.predict(X.reindex(columns=feats).iloc[mask])
         return out
 
     def get_params(self, deep: bool = True) -> dict[str, Any]:
@@ -120,8 +143,9 @@ def select_model_features(
             (for example, test or next-day rows).
         dimensions (list[str]): Categorical grouping columns to include.
         features (list[str] | None): Explicit feature list (e.g. the list a
-            saved model was trained on). None uses the configured
-            ``feature_engineering.numeric_features``.
+            saved model was trained on). None uses the default model feature
+            list: the configured ``feature_engineering.numeric_features``
+            plus their 24h-lagged copies (``MODEL_FEATURES``).
 
     Returns:
         tuple[pd.DataFrame, pd.DataFrame]: Feature matrices for ``train`` and
@@ -129,7 +153,7 @@ def select_model_features(
     """
     # Only select feature columns that actually exist in the input (some may
     # be absent if upstream data lacked the source columns).
-    wanted = features if features is not None else NUMERIC_FEATURES
+    wanted = features if features is not None else MODEL_FEATURES
     available = [c for c in wanted if c in train.columns and c in other.columns]
     train_features = train[available].reset_index(drop=True).copy()
     other_features = other[available].reset_index(drop=True).copy()
@@ -244,6 +268,10 @@ def append_metrics(
             for pickup_point, group in predictions.groupby(
                 "pickup_point", observed=True, dropna=False
             ):
+                if group["actual"].sum() <= 0:
+                    # Closed/inactive pickup point (no holdout sales): per-point
+                    # WAPE is 0/0 — undefined and would dominate the plot.
+                    continue
                 pp_row: dict[str, Any] = {
                     "grain": grain,
                     "pickup_point": str(pickup_point),
@@ -399,6 +427,21 @@ def audit_grain_results(
 # ---------------------------------------------------------------------------
 
 
+def compute_temporal_cutoff(dates: pd.Series, holdout_days: int) -> pd.Timestamp:
+    """Cutoff date of the temporal holdout for a date column.
+
+    The holdout length is the smaller of ``holdout_days`` and the larger of
+    seven days or 20% of the available dates. ``dates`` may be the raw daily
+    sales dates: the distinct-day count uses the dense span (max - min + 1),
+    matching the dense panel the split operates on. Used to compute
+    leakage-free "as of" static features BEFORE the panel is built.
+    """
+    end_date = dates.max()
+    distinct_days = int((end_date - dates.min()).days) + 1
+    test_days = min(holdout_days, max(7, int(np.ceil(distinct_days * 0.2))))
+    return end_date - pd.Timedelta(days=test_days - 1)
+
+
 def split_temporal_train_test(
     featured: pd.DataFrame, grain: str, holdout_days: int
 ) -> tuple[pd.Timestamp, pd.DataFrame, pd.DataFrame]:
@@ -420,10 +463,10 @@ def split_temporal_train_test(
             f"{MIN_EVALUABLE_DAYS} are required for a useful temporal evaluation."
         )
 
-    test_days = min(holdout_days, max(7, int(np.ceil(distinct_days * 0.2))))
-    cutoff = end_date - pd.Timedelta(days=test_days - 1)
+    cutoff = compute_temporal_cutoff(featured["date"], holdout_days)
     train = featured.loc[featured["date"] < cutoff].copy()
     test = featured.loc[featured["date"] >= cutoff].copy()
+    test_days = int((end_date - cutoff).days) + 1
 
     logger.info(
         "[%s] Temporal split: %d holdout days, cutoff %s | train %d rows, "
@@ -493,12 +536,16 @@ def train_xgboost_per_series_on_holdout(
     """Fit ONE XGBoost per series on the training history and score the holdout.
 
     Each series' model is trained without the series dimension as a feature
-    (it is constant within the group). Test series with no training rows fall
-    back to the ``rolling_mean_28`` baseline for their rows.
+    (it is constant within the group). Series with fewer than
+    ``model.per_series_min_train_days`` training rows (or none at all) fall
+    back to the ``rolling_mean_28`` baseline for their holdout rows — their
+    final model will be the pooled fallback instead (see
+    :func:`_fit_final_models_per_series`).
 
     Returns the holdout predictions clipped at zero (indexed like ``test``)
     plus the per-series best round for the refit budget.
     """
+    min_days = settings.model.per_series_min_train_days
     predictions = pd.Series(np.nan, index=test.index, dtype="float64")
     best_rounds: dict[str, int | None] = {}
     train_groups = {
@@ -508,18 +555,36 @@ def train_xgboost_per_series_on_holdout(
         ).indices.items()
     }
     test_groups = test.groupby(series_dimensions, observed=True, dropna=False).indices
-    logger.info("[%s] Training per-series XGBoost: %d series", grain, len(test_groups))
+    logger.info(
+        "[%s] Training per-series XGBoost: %d series (min train days per "
+        "dedicated model: %d)",
+        grain,
+        len(test_groups),
+        min_days,
+    )
     for key, test_idx in test_groups.items():
         skey = _series_key(key, series_dimensions)
         train_idx = train_groups.get(skey)
-        if train_idx is None:
-            logger.warning(
-                "[%s] series %r has no training rows; falling back to "
-                "rolling_mean_28 for its %d holdout rows",
-                grain,
-                skey,
-                len(test_idx),
-            )
+        if train_idx is None or len(train_idx) < min_days:
+            if train_idx is None:
+                logger.warning(
+                    "[%s] series %r has no training rows; falling back to "
+                    "rolling_mean_28 for its %d holdout rows",
+                    grain,
+                    skey,
+                    len(test_idx),
+                )
+            else:
+                logger.info(
+                    "[%s] series %r has only %d training days (< %d); "
+                    "falling back to rolling_mean_28 for its %d holdout rows "
+                    "(the final model will use the pooled fallback)",
+                    grain,
+                    skey,
+                    len(train_idx),
+                    min_days,
+                    len(test_idx),
+                )
             predictions.iloc[test_idx] = (
                 test.iloc[test_idx]["rolling_mean_28"].clip(lower=0).to_numpy()
             )
@@ -657,20 +722,41 @@ def _fit_final_models_per_series(
 
     ``tuned_rounds`` is the per-series ``{series: best_holdout_round}`` dict
     from :func:`train_xgboost_per_series_on_holdout` (an int is ignored).
+
+    Hybrid rule: series with fewer than ``model.per_series_min_train_days``
+    days get NO dedicated model — at predict time they are routed to the
+    pooled fallback model, which is trained here on ALL data with the series
+    dimension as a categorical feature (same parameter table as the pooled
+    grain, e.g. ``pickup_point`` for ``pickup_point_per_series``).
     """
+    min_days = settings.model.per_series_min_train_days
     full_x, _ = select_model_features(featured, align_with, [])
     full_y = featured["units_sold"].to_numpy(dtype="float64")
     per_series_rounds = tuned_rounds if isinstance(tuned_rounds, dict) else {}
     models: dict[str, XGBRegressor] = {}
     total_rounds = 0
     groups = featured.groupby(series_dimensions, observed=True, dropna=False).indices
+    skipped = [k for k, idx in groups.items() if len(idx) < min_days]
     logger.info(
-        "[%s] Refitting per-series point estimate on all data (%d series)",
+        "[%s] Refitting per-series point estimate on all data (%d series; "
+        "%d below the %d-day minimum -> pooled fallback)",
         grain,
         len(groups),
+        len(skipped),
+        min_days,
     )
     for key, idx in groups.items():
         skey = _series_key(key, series_dimensions)
+        if len(idx) < min_days:
+            logger.info(
+                "[%s] series %r has %d days (< %d); no dedicated model, "
+                "pooled fallback will serve it",
+                grain,
+                skey,
+                len(idx),
+                min_days,
+            )
+            continue
         model = build_xgboost_model(grain)
         if settings.model.early_stopping_rounds is not None:
             model.set_params(early_stopping_rounds=None)
@@ -684,7 +770,12 @@ def _fit_final_models_per_series(
         )
         models[skey] = model
         total_rounds += model.get_booster().num_boosted_rounds()
-    dispatcher = PerSeriesXGBRegressor(series_dimensions, models, list(full_x.columns))
+    fallback_model = _fit_pooled_fallback(
+        featured, align_with, series_dimensions, grain, full_y
+    )
+    dispatcher = PerSeriesXGBRegressor(
+        series_dimensions, models, list(full_x.columns), fallback_model=fallback_model
+    )
     return {
         "point": {
             "model": dispatcher,
@@ -694,6 +785,41 @@ def _fit_final_models_per_series(
             "n_estimators_used": total_rounds,
         }
     }
+
+
+def _fit_pooled_fallback(
+    featured: pd.DataFrame,
+    align_with: pd.DataFrame,
+    series_dimensions: list[str],
+    grain: str,
+    full_y: np.ndarray,
+) -> XGBRegressor | None:
+    """Train the pooled fallback model for a per-series dispatcher.
+
+    One model on ALL series with the series dimension as a categorical
+    feature — used at predict time for series without a dedicated model
+    (short history or unseen). Uses the parameter table of the pooled grain
+    (``<grain>`` without the ``_per_series`` suffix) when it exists. Returns
+    None when ``per_series_min_train_days = 0`` (every series gets its own
+    model, no fallback needed).
+    """
+    if settings.model.per_series_min_train_days <= 0:
+        return None
+    pooled_grain = grain.removesuffix("_per_series")
+    if pooled_grain not in settings.model.available_models:
+        pooled_grain = None
+    fallback_x, _ = select_model_features(featured, align_with, series_dimensions)
+    fallback = build_xgboost_model(pooled_grain)
+    if settings.model.early_stopping_rounds is not None:
+        fallback.set_params(early_stopping_rounds=None)
+    logger.info(
+        "[%s] Fitting pooled fallback model on all data (%d rows, params of %r)",
+        grain,
+        len(fallback_x),
+        pooled_grain or "default",
+    )
+    fallback.fit(fallback_x, full_y, verbose=settings.forecasting.log_every_n_rounds)
+    return fallback
 
 
 def iter_final_model_views(
@@ -726,6 +852,35 @@ def iter_final_model_views(
 # ---------------------------------------------------------------------------
 
 
+def carry_static_columns(
+    featured: pd.DataFrame, future: pd.DataFrame, dimensions: list[str]
+) -> pd.DataFrame:
+    """Copy per-series constant feature columns into future (forecast) rows.
+
+    Future rows are built from the dimension keys only, so a static attribute
+    (e.g. a per-category catalog size from the product reference) would be
+    NaN — filled with 0 — at prediction time. Columns that are constant
+    within every series are carried over from each series' last row instead.
+    """
+    candidates = [
+        c for c in MODEL_FEATURES if c in featured.columns and c not in future.columns
+    ]
+    if not candidates:
+        return future
+    nunique = featured.groupby(dimensions, observed=True, dropna=False)[
+        candidates
+    ].nunique(dropna=False)
+    static_cols = [c for c in candidates if int(nunique[c].max()) <= 1]
+    if not static_cols:
+        return future
+    carried = (
+        featured.groupby(dimensions, observed=True, dropna=False)[static_cols]
+        .first()
+        .reset_index()
+    )
+    return future.merge(carried, on=dimensions, how="left")
+
+
 def generate_next_day_forecasts(
     featured: pd.DataFrame,
     dimensions: list[str],
@@ -751,6 +906,9 @@ def generate_next_day_forecasts(
     )
     future["date"] = end_date + pd.Timedelta(days=1)
     future["units_sold"] = np.nan
+    # Carry per-series constant features (static reference attributes) into
+    # the future row so they are not NaN/0 at prediction time.
+    future = carry_static_columns(featured, future, dimensions)
     # Carry ALL featured columns (not just the target): the future row has NaN
     # for pp/supply context, but add_time_features recomputes the lagged
     # context (e.g. day_total_stock_lag1) from the history, so those features

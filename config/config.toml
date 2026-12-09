@@ -34,7 +34,7 @@ figures_top_features = 20
 figures_sample_rows = 2000
 
 max_rows_panel = 5_000_000
-concept_lookback_days = 120
+concept_lookback_days = 240
 
 # Maximum temporal holdout (calendar days) for the train/test evaluation.
 holdout_days = 56
@@ -93,11 +93,51 @@ snapshot_columns = [
     "expiry_date",
 ]
 
+# Human-readable labels for pickup-point codes, used in dashboards/figures
+# instead of the raw codes. Keys are the raw pickup_point ids, values must be
+# unique and non-empty (validated at config load). Codes not listed here fall
+# back to the raw code in visualisations; a coverage check warns when observed
+# codes are missing from this table.
+[forecasting.pickup_point_labels]
+"1a1c842a643d33ce" = "Pickup point 1"
+"142edab1280b2246" = "Pickup point 2"
+"2542941672fd21b8" = "Pickup point 3"
+"48db013424cf43ec" = "Pickup point 4"
+"cbcb62162e461101" = "Pickup point 5"
+"2e815a32c23cc1e2" = "Pickup point 6"
+"c725efe5d28aff6d" = "Pickup point 7"
+"18a21561ec87a9b3" = "Pickup point 8"
+"b3233bd3323f1aee" = "Pickup point 9"
+"0e7ecfc90eb1dd42" = "Pickup point 10"
+"88a117b70eadde69" = "Pickup point 11"
+"545ae77e2a832964" = "Pickup point 12"
+"f8aa98ac894848ac" = "Pickup point 13"
+"092a6887b4c84db6" = "Pickup point 14"
+"921c577da2e00dc7" = "Pickup point 15"
+"78a2806cc9346b6e" = "Pickup point 16"
+"588107787914e4be" = "Pickup point 17"
+"f4be5324d14ecdea" = "Pickup point 18"
+"f46feb23542f588a" = "Pickup point 19"
+"b230cb3e84c725e3" = "Pickup point 20"
+"be903990255560d6" = "Pickup point 21"
+"b73fc63876e68b0b" = "Pickup point 22"
+"213485bdd1fef517" = "Pickup point 23"
+"cf9122e336ffe78c" = "Pickup point 24"
+
 [feature_engineering]
 # Lags of units_sold per series (shifted, so no leakage). 7/14/21/28 capture
 # weekly / biweekly / monthly seasonality; 2/3/5/6/8/13 fill the short range.
 feature_lags = [1, 2, 3, 5, 6, 7, 8, 13, 14, 21, 28]
 rolling_windows = [3, 7, 14, 28]
+# Add a 24h-lagged copy (<name>_lag24h, shift(1) per series) of EVERY numeric
+# feature listed below. We forecast the NEXT day assuming all of the present
+# day's data is available at training/prediction time, so each feature's value
+# 24h ago is known when predicting — these lags are NOT data leakage.
+lag_24h_features = true
+# Features to REMOVE from the model (noise reduction). The classification
+# notebooks can produce a suggested list (features with no/near-zero added
+# value); paste it here and it is filtered out of the model feature list.
+excluded_features = []
 numeric_features = [
     # Lag / rolling history
     "lag_1",
@@ -131,6 +171,8 @@ numeric_features = [
     "trend_14",
     "ewma_7",
     "ewma_28",
+    "momentum_3_7",
+    "momentum_7_28",
     "history_days",
     # Demand shape (all strictly lagged — computed from past days only)
     "lag_delta_1",
@@ -151,34 +193,20 @@ numeric_features = [
     "is_holiday",
     "days_to_holiday",
     "is_payday",
-    # Business-context features (merged from pickup-point daily features)
-    "n_orders",
-    "n_unique_customers",
-    "avg_basket_units",
-    "mean_discount_pct",
-    "max_discount_pct",
-    "hot_deal_ratio",
-    "mean_days_to_expiry",
-    "urgent_sale_ratio",
-    "dlc_ratio",
-    "mean_days_past_ddm",
-    "max_days_past_ddm",
-    "regular_client_ratio",
-    "evening_order_ratio",
-    "n_distinct_products",
-    # Day-level supply features (merged from snapshots on date)
-    "day_total_stock",
-    "day_total_sold",
-    "day_n_products",
-    "day_stockout_rate",
-    "day_no_stock_rate",
-    "day_mean_discount",
-    "day_sell_through",
+    # NOTE: same-day business-context features (n_orders, day_total_sold, ...)
+    # are deliberately NOT model features: they are computed from the target
+    # day's own orders and leak the target (measured on the pickup_point
+    # holdout: WAPE 0.02 with them vs 0.36 without). Only their LAGGED
+    # versions below are valid next-day predictors.
     # Lagged business context — pp/supply features of PAST days are known when
     # forecasting a future date, so their lags are valid next-day predictors.
     "n_orders_lag1",
+    "n_orders_lag2",
+    "n_orders_lag3",
     "n_orders_lag7",
     "n_unique_customers_lag1",
+    "n_unique_customers_lag2",
+    "n_unique_customers_lag3",
     "n_unique_customers_lag7",
     "avg_basket_units_lag1",
     "avg_basket_units_lag7",
@@ -203,6 +231,8 @@ numeric_features = [
     "evening_order_ratio_lag1",
     "evening_order_ratio_lag7",
     "n_distinct_products_lag1",
+    "n_distinct_products_lag2",
+    "n_distinct_products_lag3",
     "n_distinct_products_lag7",
     "day_total_stock_lag1",
     "day_total_stock_lag7",
@@ -218,6 +248,48 @@ numeric_features = [
     "day_mean_discount_lag7",
     "day_sell_through_lag1",
     "day_sell_through_lag7",
+    # Pickup-order stream (separate, larger order table aggregated to
+    # pickup_point x date) — lagged like every other same-day context column.
+    "po_quantity_ordered_lag1",
+    "po_quantity_ordered_lag7",
+    "po_n_orders_lag1",
+    "po_n_orders_lag7",
+    "po_n_eans_lag1",
+    "po_n_eans_lag7",
+    "po_mean_price_lag1",
+    "po_mean_price_lag7",
+    "po_order_value_lag1",
+    "po_order_value_lag7",
+    # Main-category assortment/mix features (product reference taxonomy +
+    # order lines, aggregated to category x date) — same-day context, so only
+    # the lagged versions are model features.
+    "mc_n_eans_sold_lag1",
+    "mc_n_eans_sold_lag7",
+    "mc_n_concepts_sold_lag1",
+    "mc_n_concepts_sold_lag7",
+    "mc_bio_unit_share_lag1",
+    "mc_bio_unit_share_lag7",
+    "mc_mean_unit_qty_sold_lag1",
+    "mc_mean_unit_qty_sold_lag7",
+    # Static per-category reference attributes — known in advance, so they are
+    # valid WITHOUT a lag (carried into forecast rows by carry_static_columns).
+    "mc_catalog_size",
+    "mc_n_concepts",
+    "mc_bio_catalog_share",
+    "mc_mean_unit_qty_catalog",
+    "mc_pct_kg",
+    "mc_pct_l",
+    # Static per-pickup-point attributes derived from OBSERVED HISTORY — used
+    # UNLAGGED (constant per point), but computed on the TRAINING window only
+    # (statics_asof) so they never leak holdout information; at serving time
+    # all observed history is used.
+    "pp_static_mean_daily_units",
+    "pp_static_mean_daily_orders",
+    "pp_static_customers",
+    "pp_static_pct_evening",
+    "pp_static_pct_regular",
+    "pp_static_mean_discount",
+    "pp_static_age_days",
 ]
 
 [model]
@@ -225,6 +297,13 @@ numeric_features = [
 # Boosting-round patience for early stopping on the holdout. Comment out to
 # train every configured round.
 early_stopping_rounds = 50
+
+# Hybrid per-series rule: per-series grains (e.g. pickup_point_per_series)
+# fit a dedicated model ONLY for series with at least this many training days;
+# shorter series (e.g. newly opened pickup points) and unseen series are
+# routed to the POOLED model at predict time. 0 = every series gets its own
+# model (previous behavior).
+per_series_min_train_days = 180
 
 # Models are handled by name; each name is a forecast grain (the label carries
 # the actual data columns it groups on — pickup_point alone, pickup_point x
@@ -235,22 +314,18 @@ early_stopping_rounds = 50
 # all models or any subset. models_to_train MUST be a subset of
 # available_models; this is validated fail-fast when the configuration loads.
 # Per-model parameter tables live under [model.per_grain.<name>] below.
+# Workstream 3 (closed scope): the pickup-point REGRESSOR only — one pooled
+# model ("pickup_point") and one model per pickup point
+# ("pickup_point_per_series").
 available_models = [
     "pickup_point",
-    "pickup_point_main_category",
-    "pickup_point_product_concept",
-    "main_category",
-    "main_category_per_series",
-    "product_concept",
+    "pickup_point_per_series",
 ]
-models_to_train = [
-    "pickup_point",
-    "pickup_point_main_category",
-    "pickup_point_product_concept",
-    "main_category",
-    "main_category_per_series",
-    "product_concept",
-]
+# DEFAULT BEHAVIOR is now the traffic-light demand CLASSIFICATION (see
+# [classification] below: pickup_point + main_category, 3 classes). The
+# regressors remain available — list any grain here to train them again.
+# Empty list = no regression model is trained in a run.
+models_to_train = []
 
 [model.xgboost_parameters]
 objective = "count:poisson"
@@ -273,144 +348,89 @@ n_jobs = -1
 # [model.xgboost_parameters] for that model (it does not merge with the
 # default). A model without a table uses the default. Section names must be
 # entries of available_models above (validated fail-fast at load time).
-#
-# The tables below carry the point-model HPO winners (WAPE on the temporal
-# holdout, full training budget); source: data/results/workstream_3/runs/
-# <grain>/<run>/best_hyperparameters.json — re-run the HPO asset to refresh.
 # ---------------------------------------------------------------------------
 
-# pickup_point — regularized to fix overfitting (train MAE -> 0.05 while
-# holdout plateaued at ~2.87 with the old HPO winner). Measured on the temporal
-# holdout: WAPE 0.0354 -> 0.0202, MAE 2.87 -> 1.64 with these params.
+# pickup_point (pooled) — HPO winner, run 2026-12-08_19-18-38_ae602f01
+# (WAPE 0.3163 on the temporal holdout, 25/25 random trials x 2 folds, 240-day
+# lookback + momentum features; see runs/pickup_point/<run>/best_hyperparameters.json).
 [model.per_grain.pickup_point.xgboost_parameters]
 objective = "count:poisson"
-eval_metric = "mae"
+eval_metric = "poisson-nloglik"
 n_estimators = 10000
-max_depth = 3
+max_depth = 4
+learning_rate = 0.1
+subsample = 0.6
+colsample_bytree = 1.0
+reg_lambda = 2.0
+min_child_weight = 10
+gamma = 0.5
+tree_method = "hist"
+enable_categorical = true
+random_state = 42
+n_jobs = -1
+
+# pickup_point_per_series — ONE XGBoost per pickup point (same series as
+# pickup_point, but each pickup point gets its own model). HPO winner, run
+# 2026-12-08_19-18-38_ae602f01 (WAPE 0.3172; see
+# runs/pickup_point_per_series/<run>/best_hyperparameters.json).
+[model.per_grain.pickup_point_per_series.xgboost_parameters]
+objective = "count:poisson"
+eval_metric = "poisson-nloglik"
+n_estimators = 10000
+max_depth = 2
 learning_rate = 0.05
-subsample = 0.8
-colsample_bytree = 0.8
-reg_lambda = 5.0
-min_child_weight = 5
-tree_method = "hist"
-enable_categorical = true
-random_state = 42
-n_jobs = -1
-
-# pickup_point_main_category — HPO winner, WAPE 0.338
-[model.per_grain.pickup_point_main_category.xgboost_parameters]
-objective = "count:poisson"
-eval_metric = "mae"
-n_estimators = 10000
-max_depth = 6
-learning_rate = 0.01
-subsample = 1.0
-colsample_bytree = 1.0
-reg_lambda = 0.5
-min_child_weight = 1
-tree_method = "hist"
-enable_categorical = true
-random_state = 42
-n_jobs = -1
-
-# pickup_point_product_concept — HPO winner, WAPE 1.762 (fine grain, expected high)
-[model.per_grain.pickup_point_product_concept.xgboost_parameters]
-objective = "count:poisson"
-eval_metric = "mae"
-n_estimators = 10000
-max_depth = 3
-learning_rate = 0.01
-subsample = 1.0
-colsample_bytree = 0.8
+subsample = 0.6
+colsample_bytree = 0.6
 reg_lambda = 0.5
 min_child_weight = 5
-tree_method = "hist"
-enable_categorical = true
-random_state = 42
-n_jobs = -1
-
-# main_category_per_series — ONE XGBoost per main category (same series as
-# main_category, but each category gets its own model instead of one pooled
-# model). Starts from the main_category HPO winner; re-run the HPO asset for
-# this grain and refresh this table to tune it.
-[model.per_grain.main_category_per_series.xgboost_parameters]
-objective = "count:poisson"
-eval_metric = "mae"
-n_estimators = 10000
-max_depth = 6
-learning_rate = 0.1
-subsample = 1.0
-colsample_bytree = 0.8
-reg_lambda = 2.0
-min_child_weight = 1
-tree_method = "hist"
-enable_categorical = true
-random_state = 42
-n_jobs = -1
-
-# main_category (taxonomy-only: units per category per day, all pickup points)
-# HPO winner, WAPE 0.183 (run 2026-12-02_12-10-42_338c9407, 10/10 trials)
-[model.per_grain.main_category.xgboost_parameters]
-objective = "count:poisson"
-eval_metric = "mae"
-n_estimators = 10000
-max_depth = 6
-learning_rate = 0.1
-subsample = 1.0
-colsample_bytree = 0.8
-reg_lambda = 2.0
-min_child_weight = 1
-tree_method = "hist"
-enable_categorical = true
-random_state = 42
-n_jobs = -1
-
-# product_concept (taxonomy-only) — PROVISIONAL best, WAPE 0.984 after 7/10
-# trials of run 2026-12-02_12-10-42_338c9407 (search still has 3 combos left;
-# re-run the HPO asset for this grain and refresh this table).
-[model.per_grain.product_concept.xgboost_parameters]
-objective = "count:poisson"
-eval_metric = "mae"
-n_estimators = 10000
-max_depth = 3
-learning_rate = 0.01
-subsample = 1.0
-colsample_bytree = 1.0
-reg_lambda = 0.5
-min_child_weight = 1
+gamma = 0.5
 tree_method = "hist"
 enable_categorical = true
 random_state = 42
 n_jobs = -1
 
 
-# Demand-class classification (notebook: notebooks/demand_classification_main_category.ipynb,
-# applied to the main_category grain). Each main category's daily units_sold
-# is labelled into n_classes demand bands; bin edges are per-category quantiles
-# computed on the TRAINING split only (no holdout leakage).
+# Demand-class classification — the DEFAULT forecast output ("traffic light"):
+# for every pickup point AND every main category (separate models, NOT
+# pickup_point x category), predict next-day demand class.
+# Each series' daily units_sold is labelled into n_classes demand bands; bin
+# edges are per-series quantiles computed on the TRAINING split only (no
+# holdout leakage). Both a pooled ("global") and a "per_series" variant are
+# trained per grain; per-series models are only fitted for series with at
+# least [model].per_series_min_train_days training days — shorter/unseen
+# series fall back to the pooled model (same hybrid rule as the regressor).
 [classification]
 # Master switch for the demand-classification training + inference assets.
 enabled = true
-# Forecast grain the classifier runs on (dimensions = [grain]).
-grain = "main_category"
-# Class names must list exactly n_classes entries (lowest demand first).
-n_classes = 4
+# Forecast grains the demand classifier runs on (dimensions = [grain] each).
+grains = ["main_category", "pickup_point"]
+# Default class count for every grain in `grains`; class names must list
+# exactly n_classes entries (lowest demand first).
+n_classes = 3
 binning = "quantile"
-# Display names for classes 0..n_classes-1 (lowest demand first).
-class_names = ["Low", "Medium", "High", "Very high"]
+# Traffic-light display names for classes 0..n_classes-1 (lowest demand first).
+class_names = ["Low (green)", "Normal (orange)", "High (red)"]
+# Per-grain overrides: main_category gets a 4th, "very high demand" class.
+[classification.per_grain.main_category]
+n_classes = 4
+class_names = ["Low (green)", "Normal (orange)", "High (red)", "Very high (dark red)"]
 
 # Full XGBClassifier parameter table for the demand-class model
 # (num_class is set from n_classes when the model is built).
 [classification.xgboost_parameters]
 objective = "multi:softprob"
 eval_metric = "mlogloss"
+# Strongly regularized: the first pickup_point run overfit (train mlogloss 0.66
+# vs holdout 1.04 at the early-stopping round), so shallower trees + higher
+# penalties; early stopping on the holdout cuts the 5000-round budget.
 n_estimators = 5000
-max_depth = 6
+max_depth = 3
 learning_rate = 0.05
-subsample = 0.8
-colsample_bytree = 0.8
-reg_lambda = 1.0
-min_child_weight = 1
+subsample = 0.7
+colsample_bytree = 0.7
+reg_lambda = 5.0
+min_child_weight = 5
+gamma = 0.5
 tree_method = "hist"
 enable_categorical = true
 random_state = 42
@@ -478,7 +498,7 @@ enabled = true
 # params below that is 486 combos — too many for an overnight run).
 # "random" samples n_trials combinations from the lists — recommended.
 search_type = "random"
-n_trials = 5
+n_trials = 25
 random_seed = 42
 
 # Metric to minimize: "wape" | "mae".
@@ -494,11 +514,13 @@ holdout_days = 56
 # Which models (names from [model].available_models) to search. Only the
 # point-estimate model exists; the search always targets it.
 # Workload = n_trials combos x grains x cv_splits folds.
-grains = ["pickup_point_main_category"]
+# Both workstream-3 regressor models are searched (pooled + per-series);
+# each grain gets its own runs/<grain>/<run>/ folder with best_hyperparameters.json.
+grains = ["pickup_point", "pickup_point_per_series"]
 
 # Training budget per trial.
 early_stopping_rounds = 50
-max_n_estimators = 5000
+max_n_estimators = 1500
 
 # Logging verbosity during the search. Progress lines go to the Dagster logs
 # (visible live in `dagster dev` and the CLI): every log_every_n_trials-th
@@ -527,16 +549,32 @@ log_fold_details = false
 # none of its trials would match the main_category search anyway.)
 resume_from_dir = ""
 
+# Automatic resume (used when resume_from_dir is empty): if the most recent
+# INTERRUPTED run (one with trials.jsonl but no completion marker — per-grain
+# best_hyperparameters.json/experiments.json, or run-level experiments.json in
+# runs/<run>/) that is NEWER than the last COMPLETED run stored an
+# hpo_config.json whose fingerprint matches the current config exactly
+# (search_type, n_trials, random_seed, scoring, cv_splits, holdout_days,
+# grains, early_stopping_rounds, max_n_estimators, params grid, quick_mode,
+# concept_lookback_days),
+# its completed trials are reused and the search continues instead of starting
+# over. Interrupted runs older than the last completed run are ignored (the
+# completed search supersedes them), so after a finished search the next run
+# trains everything fresh. If no run matches, the run starts fresh.
+# Set false to never auto-resume.
+auto_resume = true
+
 # Parameter lists to search over. Each key is an XGBoost parameter; values are
 # the candidates. For "random", n_trials combos are sampled from these lists.
 [hyperparameter_search.params]
 
-max_depth = [3, 6, 9]
+max_depth = [2, 3, 4, 5]
 learning_rate = [0.01, 0.05, 0.1]
 subsample = [0.6, 0.8, 1.0]
 colsample_bytree = [0.6, 0.8, 1.0]
 reg_lambda = [0.5, 1.0, 2.0]
-min_child_weight = [1, 5]
+min_child_weight = [1, 3, 5, 10]
+gamma = [0.0, 0.1, 0.5]
 
 # Inference — serves the model versions saved by the training assets.
 # The forecast_inference asset consumes the SAME upstream assets as training

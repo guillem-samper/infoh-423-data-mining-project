@@ -32,7 +32,9 @@ def _predictions(
 class SingleModelFigureTests(unittest.TestCase):
     def test_one_model_only_actual_vs_predicted(self):
         preds = _predictions()
-        fig = build_test_predictions_figure(preds, "pickup_point", ["pickup_point"], model="xgboost")
+        fig = build_test_predictions_figure(
+            preds, "pickup_point", ["pickup_point"], model="xgboost"
+        )
         names = [t.name for t in fig.data]
         # every panel draws exactly actual + predicted(xgboost); no baselines
         self.assertEqual(set(names), {"actual", "predicted (xgboost)"})
@@ -41,7 +43,9 @@ class SingleModelFigureTests(unittest.TestCase):
 
     def test_title_names_model_grain_and_dates(self):
         preds = _predictions()
-        fig = build_test_predictions_figure(preds, "pickup_point", ["pickup_point"], model="xgboost")
+        fig = build_test_predictions_figure(
+            preds, "pickup_point", ["pickup_point"], model="xgboost"
+        )
         title = fig.layout.title.text
         self.assertIn("pickup_point", title)
         self.assertIn("model: xgboost", title)
@@ -52,7 +56,9 @@ class SingleModelFigureTests(unittest.TestCase):
 
     def test_panels_are_all_series_plus_top_series(self):
         preds = _predictions(series=("A", "B", "C", "D", "E"))
-        fig = build_test_predictions_figure(preds, "pickup_point", ["pickup_point"], model="xgboost", max_panels=3)
+        fig = build_test_predictions_figure(
+            preds, "pickup_point", ["pickup_point"], model="xgboost", max_panels=3
+        )
         # 1 ALL panel + 3 series panels = 4 panels -> 8 traces
         self.assertEqual(len(fig.data), 2 * 4)
         annotations = [a.text for a in fig.layout.annotations]
@@ -63,7 +69,10 @@ class SingleModelFigureTests(unittest.TestCase):
     def test_multi_dimension_grain_series_labels(self):
         preds = _predictions(dims=("pickup_point", "main_category"))
         fig = build_test_predictions_figure(
-            preds, "pickup_point_main_category", ["pickup_point", "main_category"], model="xgboost"
+            preds,
+            "pickup_point_main_category",
+            ["pickup_point", "main_category"],
+            model="xgboost",
         )
         annotations = " ".join(a.text for a in fig.layout.annotations)
         self.assertIn("A | cat1", annotations)
@@ -90,7 +99,9 @@ class BuildModelFiguresTests(unittest.TestCase):
 
     def test_explicit_models_included_when_present(self):
         preds = _predictions()
-        figs = build_model_figures(preds, "g", ["pickup_point"], models=["lag_7", "xgboost", "missing_col"])
+        figs = build_model_figures(
+            preds, "g", ["pickup_point"], models=["lag_7", "xgboost", "missing_col"]
+        )
         self.assertEqual([label for label, _ in figs], ["lag_7", "xgboost"])
 
     def test_point_only_frame(self):
@@ -168,4 +179,6 @@ class FeatureImportanceFigureTests(unittest.TestCase):
         )
 
         with self.assertRaises(TypeError):
-            build_feature_importance_figure(object(), pd.DataFrame({"a": [1.0]}), "g", "m")
+            build_feature_importance_figure(
+                object(), pd.DataFrame({"a": [1.0]}), "g", "m"
+            )

@@ -5,9 +5,9 @@ Flow for NEW raw data (no separate preparation exists, by design):
     1. Put the new raw parquet files where [paths] points (customer_path,
        pickup_path, product_reference_path, snapshot_path, ...) — either
        replace the files or change the paths in config/config.toml.
-    2. Materialize ``forecast_inference`` (it pulls the whole upstream chain:
-       raw_* -> clean_* -> forecast_order_lines -> forecast_daily_sales ->
-       forecast_daily_supply_features). The SAME ``prepare_grain_features``
+    2. Materialize ``infer_forecast`` (it pulls the whole upstream chain:
+       raw_* -> clean_* -> forecast_order_lines -> prep_daily_sales ->
+       prep_supply_features). The SAME ``prepare_grain_features``
        used at training time rebuilds the panel, so features can never drift
        between training and serving.
     3. The asset loads the configured model version (``[inference].model_version``,
@@ -45,12 +45,16 @@ from dagster_data_mining.defs.sales_forecasting.assets import (
 )
 from dagster_data_mining.defs.sales_forecasting.data_preparation import (
     PanelSizeLimitError,
+    build_pickup_point_static_features,
     prepare_grain_features,
 )
 from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
     add_time_features,
 )
-from dagster_data_mining.defs.sales_forecasting.model import select_model_features
+from dagster_data_mining.defs.sales_forecasting.model import (
+    carry_static_columns,
+    select_model_features,
+)
 from dagster_data_mining.defs.sales_forecasting.model_store import (
     list_model_versions,
     load_model,
@@ -96,6 +100,8 @@ def predict_period(
         )
         future["date"] = future_date
         future["units_sold"] = np.nan
+        # Carry per-series constant features (static reference attributes).
+        future = carry_static_columns(featured, future, dimensions)
         future_features = add_time_features(
             pd.concat([history, future], ignore_index=True), dimensions
         )
@@ -141,11 +147,11 @@ def _unique_run_folder(out_root: Path, run_stamp: dict[str, str]) -> Path:
     return out_dir
 
 
-@asset(group_name="sales_forecasting")
+@asset(name="infer_forecast", group_name="sales_forecasting")
 def forecast_inference(
     context: AssetExecutionContext,
-    forecast_daily_sales: dict[str, pd.DataFrame],
-    forecast_daily_supply_features: pd.DataFrame,
+    prep_daily_sales: dict[str, pd.DataFrame],
+    prep_supply_features: pd.DataFrame,
 ) -> Output[dict[str, Any]]:
     """Serve saved model versions on the current (possibly new) raw data.
 
@@ -167,9 +173,14 @@ def forecast_inference(
             metadata={"skipped": "inference.enabled=false"},
         )
 
-    daily_sales = forecast_daily_sales["daily_sales"]
-    pp_features = forecast_daily_sales["pp_daily_features"]
-    supply_features = forecast_daily_supply_features
+    daily_sales = prep_daily_sales["daily_sales"]
+    pp_features = prep_daily_sales["pp_daily_features"]
+    po_features = prep_daily_sales.get("po_daily_features")
+    taxonomy_static = prep_daily_sales.get("category_static_features")
+    # Serving-time statics may use ALL observed history (known at prediction
+    # time — no holdout exists here), so asof=None.
+    pp_static = build_pickup_point_static_features(pp_features, asof=None)
+    supply_features = prep_supply_features
     run_stamp = _run_stamp(context)
     horizon_days = settings.inference.horizon_days
     version_ref = settings.inference.model_version
@@ -215,6 +226,9 @@ def forecast_inference(
                 supply_features,
                 grain,
                 dimensions,
+                po_features=po_features,
+                taxonomy_static=taxonomy_static,
+                pp_static=pp_static,
                 concept_lookback_days=CONCEPT_LOOKBACK_DAYS,
                 max_rows=settings.forecasting.max_rows_panel,
             )
@@ -245,9 +259,7 @@ def forecast_inference(
         )
         predictions.insert(0, "grain", grain)
 
-        period = (
-            f"{predictions['date'].min():%Y-%m-%d}_to_{predictions['date'].max():%Y-%m-%d}"
-        )
+        period = f"{predictions['date'].min():%Y-%m-%d}_to_{predictions['date'].max():%Y-%m-%d}"
         out_root = settings.paths.inference_output_dir / grain / period
         out_dir = _unique_run_folder(out_root, run_stamp)
         predictions.to_parquet(out_dir / "predictions.parquet", index=False)
@@ -303,7 +315,11 @@ def forecast_inference(
 
     served = [g for g, r in results.items() if "predictions" in r]
     return Output(
-        value={"models": results, "run_timestamp": run_stamp["run_timestamp"], "run_id": run_stamp["run_id"]},
+        value={
+            "models": results,
+            "run_timestamp": run_stamp["run_timestamp"],
+            "run_id": run_stamp["run_id"],
+        },
         metadata={
             "models_served": len(served),
             "models_skipped": len(results) - len(served),

@@ -5,7 +5,7 @@ look: header KPIs, auto-generated key findings, cleaning impact, raw and
 cleaned quality profiles, validation results and daily-availability
 visualizations. It writes
 it to a per-run timestamped folder under ``data_quality_output_dir/runs/``
-plus a stable copy at ``<data_quality_output_dir>/data_quality_dashboard.html``
+plus a stable copy at ``<data_quality_output_dir>/report_dashboard.html``
 (always the latest run).
 """
 
@@ -33,27 +33,27 @@ _RAW_DATASETS = [
     "raw_product_snapshots",
 ]
 _CLEAN_DATASETS = [
-    "clean_customers",
-    "clean_pickup_orders",
-    "clean_product_snapshots",
-    "clean_product_reference",
+    "prep_customers",
+    "prep_pickup_orders",
+    "prep_product_snapshots",
+    "prep_product_reference",
 ]
 
 
-@asset(group_name="data_quality")
+@asset(name="report_dashboard", group_name="data_quality")
 def data_quality_dashboard(
     context: AssetExecutionContext,
     raw_customers: pd.DataFrame,
     raw_pickup_orders: pd.DataFrame,
     raw_product_reference: pd.DataFrame,
     raw_product_snapshots: pd.DataFrame,
-    clean_customers: dict[str, Any],
-    clean_pickup_orders: dict[str, Any],
-    clean_product_snapshots: dict[str, Any],
-    clean_product_reference: dict[str, Any],
-    data_availability: pd.DataFrame,
-    data_availability_branch: pd.DataFrame,
-    data_quality_validation: pd.DataFrame,
+    prep_customers: dict[str, Any],
+    prep_pickup_orders: dict[str, Any],
+    prep_product_snapshots: dict[str, Any],
+    prep_product_reference: dict[str, Any],
+    report_availability: pd.DataFrame,
+    report_availability_branch: pd.DataFrame,
+    report_data_quality_validation: pd.DataFrame,
 ) -> Output[dict[str, Any]]:
     """Build the HTML data-quality report (raw quality, cleaning effect, availability).
 
@@ -68,10 +68,10 @@ def data_quality_dashboard(
         "raw_product_snapshots": raw_product_snapshots,
     }
     clean_assets = {
-        "clean_customers": clean_customers,
-        "clean_pickup_orders": clean_pickup_orders,
-        "clean_product_snapshots": clean_product_snapshots,
-        "clean_product_reference": clean_product_reference,
+        "prep_customers": prep_customers,
+        "prep_pickup_orders": prep_pickup_orders,
+        "prep_product_snapshots": prep_product_snapshots,
+        "prep_product_reference": prep_product_reference,
     }
     clean_tables = {name: out["data"] for name, out in clean_assets.items()}
 
@@ -142,8 +142,8 @@ def data_quality_dashboard(
     total_raw = sum(r["rows_before"] for r in overview)
     total_clean = sum(r["rows_after"] for r in overview)
     total_pct = 100.0 * (total_raw - total_clean) / total_raw if total_raw else 0.0
-    n_checks = int(len(data_quality_validation))
-    n_failed = int((~data_quality_validation["passed"]).sum())
+    n_checks = int(len(report_data_quality_validation))
+    n_failed = int((~report_data_quality_validation["passed"]).sum())
     hero = dq_report.hero_html(
         [
             (f"{total_raw:,}", "raw rows received (4 tables)", ""),
@@ -160,13 +160,13 @@ def data_quality_dashboard(
                 "ok" if n_failed == 0 else "watch",
             ),
             (
-                f"{data_availability['ean_code'].nunique():,}",
+                f"{report_availability['ean_code'].nunique():,}",
                 "products in the daily availability table",
                 "",
             ),
             (
-                f"{data_availability['snapshot_date'].min().date()} → "
-                f"{data_availability['snapshot_date'].max().date()}",
+                f"{report_availability['snapshot_date'].min().date()} → "
+                f"{report_availability['snapshot_date'].max().date()}",
                 "period covered",
                 "",
             ),
@@ -289,8 +289,8 @@ def data_quality_dashboard(
     )
 
     # --- Section 4: daily availability -----------------------------------
-    avail = data_availability
-    avail_branch = data_availability_branch
+    avail = report_availability
+    avail_branch = report_availability_branch
     avail_items: list[Any] = [
         dq_report.availability_stats_html(avail, avail_branch),
         (
@@ -327,7 +327,7 @@ def data_quality_dashboard(
     validation_section = (
         "Validation checks",
         "Independent checks on the cleaned tables, coded separately from the cleaning rules. Every check should return zero failing rows.",
-        [dq_report.validation_section_html(data_quality_validation)],
+        [dq_report.validation_section_html(report_data_quality_validation)],
     )
 
     findings_section = (
@@ -339,7 +339,7 @@ def data_quality_dashboard(
                 overview,
                 clean_profiles,
                 issues_by_dataset,
-                data_quality_validation,
+                report_data_quality_validation,
                 avail,
                 avail_branch,
             )

@@ -3,7 +3,7 @@
 Each ``clean_*`` asset applies a configurable set of cleaning rules to one raw
 dataset (rules in ``[data_quality]`` of config.toml) and returns both the
 cleaned DataFrame and per-rule issue counts in the Dagster metadata, so the
-``data_quality_report`` asset can aggregate them into a single report.
+``report_data_quality`` asset can aggregate them into a single report.
 
 Cleaning rules implemented:
 - Date normalization (timezone-naive, floored to day)
@@ -64,10 +64,10 @@ RAW_KEY_COLUMNS: dict[str, list[str]] = {
     "raw_product_snapshots": ["snapshot_date", "ean_code", "shop_branch"],
 }
 CLEAN_KEY_COLUMNS: dict[str, list[str]] = {
-    "clean_customers": ["order_id", "ean_code"],
-    "clean_pickup_orders": ["order_date", "pickup_point", "ean_code"],
-    "clean_product_reference": ["ean_code"],
-    "clean_product_snapshots": ["snapshot_date", "ean_code", "shop_branch"],
+    "prep_customers": ["order_id", "ean_code"],
+    "prep_pickup_orders": ["order_date", "pickup_point", "ean_code"],
+    "prep_product_reference": ["ean_code"],
+    "prep_product_snapshots": ["snapshot_date", "ean_code", "shop_branch"],
 }
 
 # Allowed expiry-type values; anything else (incl. missing) is invalid.
@@ -334,11 +334,11 @@ def _dedup(
 
 
 # ---------------------------------------------------------------------------
-# clean_customers
+# prep_customers
 # ---------------------------------------------------------------------------
 
 
-@asset(group_name="data_quality")
+@asset(name="prep_customers", group_name="data_quality")
 def clean_customers(
     context: AssetExecutionContext, raw_customers: pd.DataFrame
 ) -> Output[dict[str, Any]]:
@@ -435,7 +435,7 @@ def clean_customers(
 
     save_dataset_in_disk(df=df_clean, file_name="clean_customers.parquet")
     context.log.info(
-        "clean_customers: %d -> %d rows (removed %d: dups=%d, dlc=%d, ddm=%d, price=%d, qty=%d, date_type=%d, expiry_missing=%d, pickup_missing=%d, pickup<order=%d; corrected: expiry_capped=%d, qty_capped=%d)",
+        "prep_customers: %d -> %d rows (removed %d: dups=%d, dlc=%d, ddm=%d, price=%d, qty=%d, date_type=%d, expiry_missing=%d, pickup_missing=%d, pickup<order=%d; corrected: expiry_capped=%d, qty_capped=%d)",
         issues["rows_before"],
         issues["rows_after"],
         issues["rows_removed_total"],
@@ -460,11 +460,11 @@ def clean_customers(
 
 
 # ---------------------------------------------------------------------------
-# clean_pickup_orders
+# prep_pickup_orders
 # ---------------------------------------------------------------------------
 
 
-@asset(group_name="data_quality")
+@asset(name="prep_pickup_orders", group_name="data_quality")
 def clean_pickup_orders(
     context: AssetExecutionContext, raw_pickup_orders: pd.DataFrame
 ) -> Output[dict[str, Any]]:
@@ -519,7 +519,7 @@ def clean_pickup_orders(
     issues["rows_after"] = int(len(df))
     save_dataset_in_disk(df=df, file_name="clean_pickup_orders.parquet")
     context.log.info(
-        "clean_pickup_orders: %d -> %d rows (missing_price=%d, nonpositive_price=%d, invalid_date=%d, nonpositive_qty=%d, dup_keys=%d)",
+        "prep_pickup_orders: %d -> %d rows (missing_price=%d, nonpositive_price=%d, invalid_date=%d, nonpositive_qty=%d, dup_keys=%d)",
         issues["rows_before"],
         issues["rows_after"],
         issues["missing_price_removed"],
@@ -532,11 +532,11 @@ def clean_pickup_orders(
 
 
 # ---------------------------------------------------------------------------
-# clean_product_snapshots
+# prep_product_snapshots
 # ---------------------------------------------------------------------------
 
 
-@asset(group_name="data_quality")
+@asset(name="prep_product_snapshots", group_name="data_quality")
 def clean_product_snapshots(
     context: AssetExecutionContext, raw_product_snapshots: pd.DataFrame
 ) -> Output[dict[str, Any]]:
@@ -705,7 +705,7 @@ def clean_product_snapshots(
 
     save_dataset_in_disk(df=df_clean, file_name="clean_product_snapshots.parquet")
     context.log.info(
-        "clean_product_snapshots: %d -> %d rows (dup_keys=%d, unknown_type=%d, dlc=%d, ddm=%d, price=%d, unbalanced before/after=%d/%d, neg_sold=%d)",
+        "prep_product_snapshots: %d -> %d rows (dup_keys=%d, unknown_type=%d, dlc=%d, ddm=%d, price=%d, unbalanced before/after=%d/%d, neg_sold=%d)",
         issues["rows_before"],
         issues["rows_after"],
         n_dup,
@@ -721,11 +721,11 @@ def clean_product_snapshots(
 
 
 # ---------------------------------------------------------------------------
-# clean_product_reference
+# prep_product_reference
 # ---------------------------------------------------------------------------
 
 
-@asset(group_name="data_quality")
+@asset(name="prep_product_reference", group_name="data_quality")
 def clean_product_reference(
     context: AssetExecutionContext,
     raw_product_reference: pd.DataFrame,
@@ -827,7 +827,7 @@ def clean_product_reference(
     issues["rows_after"] = int(len(df))
     save_dataset_in_disk(df=df, file_name="clean_product_reference.parquet")
     context.log.info(
-        "clean_product_reference: %d rows (cat missing %d->%d, bio true=%d/left missing=%d, concept missing=%d, uq outliers=%d)",
+        "prep_product_reference: %d rows (cat missing %d->%d, bio true=%d/left missing=%d, concept missing=%d, uq outliers=%d)",
         len(df),
         issues["missing_category_before"],
         issues["missing_category_after"],
@@ -894,11 +894,11 @@ def _classify_availability_status(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-@asset(group_name="data_quality")
+@asset(name="report_availability_branch", group_name="data_quality")
 def data_availability_branch(
     context: AssetExecutionContext,
-    clean_product_snapshots: dict[str, Any],
-    clean_product_reference: dict[str, Any],
+    prep_product_snapshots: dict[str, Any],
+    prep_product_reference: dict[str, Any],
 ) -> Output[pd.DataFrame]:
     """Branch-level daily availability: one row per date x EAN x shop branch.
 
@@ -909,8 +909,8 @@ def data_availability_branch(
     Operational diagnosis (one branch sold out while another sold nothing)
     needs this grain — the product-day aggregate hides it.
     """
-    snap = clean_product_snapshots["data"]
-    ref = clean_product_reference["data"]
+    snap = prep_product_snapshots["data"]
+    ref = prep_product_reference["data"]
     if "stock_values_imputed" in snap.columns:
         incomplete = snap["stock_values_imputed"]
     else:
@@ -937,7 +937,7 @@ def data_availability_branch(
     }
     save_dataset_in_disk(df=branch, file_name="daily_availability_branch.parquet")
     context.log.info(
-        "data_availability_branch: %d branch-days | %d branches, %d products | unbalanced=%d, unknown-stock=%d",
+        "report_availability_branch: %d branch-days | %d branches, %d products | unbalanced=%d, unknown-stock=%d",
         len(branch),
         branch["shop_branch"].nunique(),
         branch["ean_code"].nunique(),
@@ -957,20 +957,20 @@ def data_availability_branch(
     )
 
 
-@asset(group_name="data_quality")
+@asset(name="report_availability", group_name="data_quality")
 def data_availability(
     context: AssetExecutionContext,
-    data_availability_branch: pd.DataFrame,
+    report_availability_branch: pd.DataFrame,
 ) -> Output[pd.DataFrame]:
     """Product-day availability: one row per date x EAN, aggregated across branches.
 
-    Derived from ``data_availability_branch`` so both grains share one
+    Derived from ``report_availability_branch`` so both grains share one
     classification implementation. Only product-days that EXIST in the
     snapshots get a row: a product absent from the snapshots on a date has no
     row here — that absence cannot be distinguished from the product not
     being listed on the app that day, and is not evidence of unavailability.
     """
-    branch = data_availability_branch
+    branch = report_availability_branch
     daily_availability = branch.groupby(
         ["snapshot_date", "ean_code"], as_index=False
     ).agg(
@@ -992,7 +992,7 @@ def data_availability(
     }
     save_dataset_in_disk(df=daily_availability, file_name="daily_availability.parquet")
     context.log.info(
-        "data_availability: %d product-days | %d products | unbalanced=%d, unknown-stock=%d",
+        "report_availability: %d product-days | %d products | unbalanced=%d, unknown-stock=%d",
         len(daily_availability),
         daily_availability["ean_code"].nunique(),
         int(daily_availability["stock_unbalanced"].sum()),
@@ -1018,21 +1018,21 @@ def data_availability(
 
 
 # ---------------------------------------------------------------------------
-# data_quality_report — aggregates all cleaning issue counts into one report
+# report_data_quality — aggregates all cleaning issue counts into one report
 # ---------------------------------------------------------------------------
 
 
-@asset(group_name="data_quality")
+@asset(name="report_data_quality", group_name="data_quality")
 def data_quality_report(
     context: AssetExecutionContext,
     raw_customers: pd.DataFrame,
     raw_pickup_orders: pd.DataFrame,
     raw_product_reference: pd.DataFrame,
     raw_product_snapshots: pd.DataFrame,
-    clean_customers: dict[str, Any],
-    clean_pickup_orders: dict[str, Any],
-    clean_product_snapshots: dict[str, Any],
-    clean_product_reference: dict[str, Any],
+    prep_customers: dict[str, Any],
+    prep_pickup_orders: dict[str, Any],
+    prep_product_snapshots: dict[str, Any],
+    prep_product_reference: dict[str, Any],
 ) -> Output[pd.DataFrame]:
     """Aggregate the data-quality issues and the effect of cleaning per dataset.
 
@@ -1045,16 +1045,16 @@ def data_quality_report(
     business keys remaining (both computed from the cleaned DataFrame).
     """
     raw_tables = {
-        "clean_customers": raw_customers,
-        "clean_pickup_orders": raw_pickup_orders,
-        "clean_product_snapshots": raw_product_snapshots,
-        "clean_product_reference": raw_product_reference,
+        "prep_customers": raw_customers,
+        "prep_pickup_orders": raw_pickup_orders,
+        "prep_product_snapshots": raw_product_snapshots,
+        "prep_product_reference": raw_product_reference,
     }
     clean_assets = {
-        "clean_customers": clean_customers,
-        "clean_pickup_orders": clean_pickup_orders,
-        "clean_product_snapshots": clean_product_snapshots,
-        "clean_product_reference": clean_product_reference,
+        "prep_customers": prep_customers,
+        "prep_pickup_orders": prep_pickup_orders,
+        "prep_product_snapshots": prep_product_snapshots,
+        "prep_product_reference": prep_product_reference,
     }
     rows: list[dict[str, Any]] = []
     json_datasets: dict[str, Any] = {}
@@ -1096,7 +1096,7 @@ def data_quality_report(
     report_df.to_csv(output_path, index=False)
     _save_report_json(
         {
-            "generated_by": "data_quality_report asset",
+            "generated_by": "report_data_quality asset",
             "datasets": json_datasets,
         },
         "data_quality_report.json",
@@ -1119,7 +1119,7 @@ def data_quality_report(
 
 
 # ---------------------------------------------------------------------------
-# data_quality_validation — independent post-cleaning checks
+# report_data_quality_validation — independent post-cleaning checks
 # ---------------------------------------------------------------------------
 
 
@@ -1137,13 +1137,13 @@ def _check(
     )
 
 
-@asset(group_name="data_quality")
+@asset(name="report_data_quality_validation", group_name="data_quality")
 def data_quality_validation(
     context: AssetExecutionContext,
-    clean_customers: dict[str, Any],
-    clean_pickup_orders: dict[str, Any],
-    clean_product_snapshots: dict[str, Any],
-    clean_product_reference: dict[str, Any],
+    prep_customers: dict[str, Any],
+    prep_pickup_orders: dict[str, Any],
+    prep_product_snapshots: dict[str, Any],
+    prep_product_reference: dict[str, Any],
 ) -> Output[pd.DataFrame]:
     """Independently validate the CLEANED tables against the business constraints.
 
@@ -1155,46 +1155,46 @@ def data_quality_validation(
     checks: list[dict[str, Any]] = []
 
     # --- customer orders ---
-    df = clean_customers["data"]
+    df = prep_customers["data"]
     new_p = pd.to_numeric(df["new_price"], errors="coerce")
     old_p = pd.to_numeric(df["old_price"], errors="coerce")
     q = pd.to_numeric(df["quantity"], errors="coerce")
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "invalid_price",
         int((~((new_p > 0) & (new_p < old_p) & (old_p > 0))).sum()),
     )
     _check(
-        checks, "clean_customers", "nonpositive_quantity", int((q.fillna(0) <= 0).sum())
+        checks, "prep_customers", "nonpositive_quantity", int((q.fillna(0) <= 0).sum())
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "invalid_order_date",
         int(df["order_date"].isna().sum()),
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "missing_pickup_date",
         int(df["pick_up_date"].isna().sum()),
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "missing_expiry_date",
         int(df["expiry_date"].isna().sum()),
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "unknown_date_type",
         int((~df["date_type"].isin(ALLOWED_DATE_TYPES)).sum()),
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "dlc_sold_after_expiry",
         int(
             ((df["date_type"] == "DLC") & (df["order_date"] > df["expiry_date"])).sum()
@@ -1202,7 +1202,7 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "ddm_sold_past_grace",
         int(
             (
@@ -1216,25 +1216,25 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "pickup_before_order",
         int((df["pick_up_date"] < df["order_date"]).sum()),
     )
     _check(
         checks,
-        "clean_customers",
+        "prep_customers",
         "duplicate_keys",
-        int(df.duplicated(subset=CLEAN_KEY_COLUMNS["clean_customers"]).sum()),
+        int(df.duplicated(subset=CLEAN_KEY_COLUMNS["prep_customers"]).sum()),
     )
 
     # --- pickup orders ---
-    df = clean_pickup_orders["data"]
+    df = prep_pickup_orders["data"]
     new_p = pd.to_numeric(df["new_price"], errors="coerce")
-    _check(checks, "clean_pickup_orders", "missing_price", int(new_p.isna().sum()))
-    _check(checks, "clean_pickup_orders", "nonpositive_price", int((new_p <= 0).sum()))
+    _check(checks, "prep_pickup_orders", "missing_price", int(new_p.isna().sum()))
+    _check(checks, "prep_pickup_orders", "nonpositive_price", int((new_p <= 0).sum()))
     _check(
         checks,
-        "clean_pickup_orders",
+        "prep_pickup_orders",
         "invalid_date",
         int(df["order_date"].isna().sum()),
     )
@@ -1242,36 +1242,36 @@ def data_quality_validation(
         qoq = pd.to_numeric(df["quantity_ordered"], errors="coerce")
         _check(
             checks,
-            "clean_pickup_orders",
+            "prep_pickup_orders",
             "nonpositive_quantity",
             int((qoq.fillna(0) <= 0).sum()),
         )
     _check(
         checks,
-        "clean_pickup_orders",
+        "prep_pickup_orders",
         "duplicate_keys",
-        int(df.duplicated(subset=CLEAN_KEY_COLUMNS["clean_pickup_orders"]).sum()),
+        int(df.duplicated(subset=CLEAN_KEY_COLUMNS["prep_pickup_orders"]).sum()),
     )
 
     # --- product snapshots ---
-    df = clean_product_snapshots["data"]
+    df = prep_product_snapshots["data"]
     new_p = pd.to_numeric(df["new_price"], errors="coerce")
     old_p = pd.to_numeric(df["old_price"], errors="coerce")
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "invalid_price",
         int((~((new_p > 0) & (new_p < old_p) & (old_p > 0))).sum()),
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "unknown_date_type",
         int((~df["date_type"].isin(ALLOWED_DATE_TYPES)).sum()),
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "dlc_sold_after_expiry",
         int(
             (
@@ -1281,7 +1281,7 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "ddm_sold_past_grace",
         int(
             (
@@ -1295,7 +1295,7 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "negative_start_stock",
         int(
             (
@@ -1306,7 +1306,7 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "sold_exceeds_start",
         int(
             (
@@ -1319,7 +1319,7 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "unbalanced_stock",
         int(
             (
@@ -1330,22 +1330,22 @@ def data_quality_validation(
     )
     _check(
         checks,
-        "clean_product_snapshots",
+        "prep_product_snapshots",
         "duplicate_keys",
-        int(df.duplicated(subset=CLEAN_KEY_COLUMNS["clean_product_snapshots"]).sum()),
+        int(df.duplicated(subset=CLEAN_KEY_COLUMNS["prep_product_snapshots"]).sum()),
     )
 
     # --- product reference ---
-    df = clean_product_reference["data"]
+    df = prep_product_reference["data"]
     _check(
         checks,
-        "clean_product_reference",
+        "prep_product_reference",
         "duplicate_ean",
         int(df.duplicated(subset=["ean_code"]).sum()),
     )
     _check(
         checks,
-        "clean_product_reference",
+        "prep_product_reference",
         "missing_ean",
         int(df["ean_code"].isna().sum()),
     )
@@ -1357,7 +1357,7 @@ def data_quality_validation(
     validation_df.to_csv(output_path, index=False)
     _save_report_json(
         {
-            "generated_by": "data_quality_validation asset",
+            "generated_by": "report_data_quality_validation asset",
             "all_passed": n_failed == 0,
             "checks": checks,
         },

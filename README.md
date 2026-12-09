@@ -75,6 +75,24 @@ The rolling backtest applies early stopping within each training fold and
 writes fold metrics, predictions, and the settings/selected round counts to
 the output directory.
 
+## Combined forecast dashboard (workstream 3)
+
+A read-only Streamlit dashboard combining both workstream-3 streams — pickup-point
+units-sold regression and main-category demand classification — from the latest
+Dagster run and served inference outputs:
+
+```bash
+.venv/bin/streamlit run analysis/combined_dashboard.py
+```
+
+Tabs: Overview (KPIs + confusion matrix), Pickup points (holdout actual vs predicted,
+per-point WAPE, served 7-day forecast), Main categories (confusion matrix, per-category
+accuracy, class series, served class probabilities), Combined view (both streams side
+by side for the same horizon). It reads `data/results/workstream_3/runs/<latest run>/`
+and `data/results/workstream_3/inference/<model>/`; materialize `train_forecast`,
+`train_demand_classification` and then `infer_forecast`, `infer_demand_classification`
+to refresh the data.
+
 ## Learn more
 
 To learn more about this template and Dagster in general:

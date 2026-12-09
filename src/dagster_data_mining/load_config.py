@@ -18,6 +18,7 @@ CONFIG_PATH = PROJECT_ROOT / "config" / "config.toml"
 # default content of model.available_models / model.models_to_train.
 AVAILABLE_MODEL_LABELS = [
     "pickup_point",
+    "pickup_point_per_series",
     "pickup_point_main_category",
     "pickup_point_product_concept",
     "main_category",
@@ -110,6 +111,35 @@ class ForecastingConfig(BaseModel):
     discount_labels: list[str]
     snapshot_columns: list[str]
 
+    # Human-readable label per raw pickup_point code (dashboards/figures show
+    # these instead of the codes). Values must be unique and non-empty;
+    # unmapped codes fall back to the raw code (see pickup_point_label).
+    pickup_point_labels: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _pickup_point_labels_must_be_unique_and_nonempty(self) -> "ForecastingConfig":
+        for code, label in self.pickup_point_labels.items():
+            if not code.strip() or not label.strip():
+                raise ValueError(
+                    "forecasting.pickup_point_labels: keys and values must be "
+                    f"non-empty strings, got {code!r} -> {label!r}"
+                )
+        dupes = {
+            l
+            for l in self.pickup_point_labels.values()
+            if list(self.pickup_point_labels.values()).count(l) > 1
+        }
+        if dupes:
+            raise ValueError(
+                f"forecasting.pickup_point_labels: duplicate label(s) {sorted(dupes)}; "
+                "each label must map to exactly one pickup-point code"
+            )
+        return self
+
+    def pickup_point_label(self, code: str) -> str:
+        """Display label for a raw pickup-point code (raw code if unmapped)."""
+        return self.pickup_point_labels.get(str(code), str(code))
+
 
 class XGBoostParametersConfig(BaseModel):
     """XGBoost parameters for the forecasting models.
@@ -154,6 +184,13 @@ class ModelConfig(BaseModel):
     # Boosting-round patience for early stopping on the holdout; absent means
     # no early stopping.
     early_stopping_rounds: int | None = Field(default=None, gt=0)
+
+    # Hybrid per-series rule: per-series grains (e.g. pickup_point_per_series)
+    # train a dedicated model ONLY for series with at least this many training
+    # days; shorter (e.g. newly opened) or unseen series fall back to the
+    # pooled model at predict time. 0 disables the filter (every series gets
+    # its own model, previous behavior).
+    per_series_min_train_days: int = Field(default=180, ge=0)
 
     # Keyed by model name; a model WITH a table here runs with its own full
     # parameter table (it REPLACES the default table for that model — tables
@@ -203,6 +240,14 @@ class FeatureEngineeringConfig(BaseModel):
     feature_lags: list[int]
     rolling_windows: list[int]
     numeric_features: list[str]
+    # When true, every numeric feature also gets a 24h-lagged copy
+    # (<name>_lag24h, shifted one day per series). Next-day forecasts assume
+    # all of the present day's data is available at prediction time, so a
+    # feature's value 24h ago is always known — these lags are NOT leakage.
+    lag_24h_features: bool = True
+    # Features removed from the model feature list (noise reduction); the
+    # classification notebooks can suggest a list of low-value features.
+    excluded_features: list[str] = Field(default_factory=list)
 
 
 class AuditConfig(BaseModel):
@@ -248,8 +293,17 @@ class DataQualityConfig(BaseModel):
     availability_discount_top_categories: int = Field(default=10, gt=0)
 
 
+class ClassificationGrainConfig(BaseModel):
+    """Per-grain class setup overriding the [classification] defaults."""
+
+    n_classes: int = Field(ge=2, le=10)
+    # Labels for classes 0..n_classes-1 (lowest demand first); when absent the
+    # default class_names are used (or generic names if those are absent too).
+    class_names: list[str] | None = None
+
+
 class ClassificationConfig(BaseModel):
-    """Demand-class classification (main_category grain, notebook-driven).
+    """Demand-class classification (traffic-light demand bands).
 
     Each series' daily ``units_sold`` is labelled into ``n_classes`` demand
     bands. With ``binning = "quantile"`` the bin edges are computed PER SERIES
@@ -257,20 +311,62 @@ class ClassificationConfig(BaseModel):
     definition. ``class_names`` labels classes 0..n_classes-1 (lowest demand
     first); when absent, generic names are generated.
 
+    ``n_classes``/``class_names`` are the defaults for every grain in ``grains``;
+    a ``[classification.per_grain.<grain>]`` table overrides them for one grain
+    (e.g. 4 classes for main_category, 3 for pickup_point).
+
     ``xgboost_parameters`` is a complete XGBClassifier parameter table
-    (objective ``multi:softprob``); ``num_class`` is set from ``n_classes``
-    when the model is built.
+    (objective ``multi:softprob``); ``num_class`` is set from the grain's
+    ``n_classes`` when the model is built.
     """
 
     # Master switch for the demand-classification assets (training +
     # inference); false skips both.
     enabled: bool = True
-    # Forecast grain the classifier runs on (dimensions = [grain]).
-    grain: str = "main_category"
+    # Forecast grains the classifier runs on (dimensions = [grain] each).
+    grains: list[str] = Field(default_factory=lambda: ["main_category"])
     n_classes: int = Field(default=4, ge=2, le=10)
     binning: Literal["quantile"] = "quantile"
     class_names: list[str] | None = None
+    # Per-grain overrides of n_classes/class_names, keyed by grain.
+    per_grain: dict[str, ClassificationGrainConfig] = Field(default_factory=dict)
     xgboost_parameters: XGBoostParametersConfig
+
+    def classes_for(self, grain: str) -> tuple[int, list[str]]:
+        """(n_classes, class_names) for one grain: per_grain override or default."""
+        cfg = self.per_grain.get(grain)
+        n = cfg.n_classes if cfg is not None else self.n_classes
+        names = (
+            cfg.class_names if cfg is not None and cfg.class_names else self.class_names
+        )
+        names = names or [f"class_{i}" for i in range(n)]
+        if len(names) != n:
+            src = (
+                f"classification.per_grain.{grain}"
+                if cfg is not None
+                else "classification"
+            )
+            raise ValueError(
+                f"{src}.class_names must list exactly n_classes={n} entries, got {names}"
+            )
+        return n, names
+
+    @model_validator(mode="after")
+    def _classification_grains_must_be_available(self) -> "ClassificationConfig":
+        unknown = [g for g in self.grains if g not in AVAILABLE_MODEL_LABELS]
+        if unknown:
+            raise ValueError(
+                "classification.grains contains grain(s) the pipeline cannot "
+                f"build: {unknown}. available models = {AVAILABLE_MODEL_LABELS}"
+            )
+        unknown_pg = [g for g in self.per_grain if g not in AVAILABLE_MODEL_LABELS]
+        if unknown_pg:
+            raise ValueError(
+                "classification.per_grain contains table(s) for grain(s) the "
+                f"pipeline cannot build: {unknown_pg}. "
+                f"available models = {AVAILABLE_MODEL_LABELS}"
+            )
+        return self
 
 
 class HyperparameterSearchConfig(BaseModel):
@@ -296,6 +392,13 @@ class HyperparameterSearchConfig(BaseModel):
     # reused instead of refitted when this run starts (resume after
     # interruption). Empty = start fresh.
     resume_from_dir: str = ""
+    # When resume_from_dir is empty, automatically resume the most recent
+    # INTERRUPTED run (one with trials.jsonl but no best_hyperparameters.json)
+    # whose stored config fingerprint matches the current config exactly
+    # (search_type, n_trials, random_seed, scoring, cv_splits, holdout_days,
+    # grains, early_stopping_rounds, max_n_estimators, params grid, quick_mode).
+    # If nothing matches, the run starts fresh. Set false to always start fresh.
+    auto_resume: bool = True
 
 
 class InferenceConfig(BaseModel):

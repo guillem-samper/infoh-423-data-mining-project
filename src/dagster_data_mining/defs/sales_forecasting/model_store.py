@@ -33,7 +33,9 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-VERSION_STEM_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}(?:_\d+)?$")
+VERSION_STEM_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}(?:_\d+)?$"
+)
 """Version stem pattern: ``YYYY-MM-DD_HH-MM-SS_<run_id[:8]>`` (+ optional collision suffix)."""
 
 
@@ -117,7 +119,9 @@ def save_model_version(
     return pointer
 
 
-def list_model_versions(models_root: Path | str, model_name: str) -> list[dict[str, Any]]:
+def list_model_versions(
+    models_root: Path | str, model_name: str
+) -> list[dict[str, Any]]:
     """List all stored versions of a model, oldest first (names sort by timestamp)."""
     directory = model_dir(models_root, model_name)
     if not directory.is_dir():
@@ -271,7 +275,9 @@ def validate_inference_input(
             "the raw data looks stale — upload the newer files first."
         )
 
-    predicted_dates = [end_date + pd.Timedelta(days=h) for h in range(1, horizon_days + 1)]
+    predicted_dates = [
+        end_date + pd.Timedelta(days=h) for h in range(1, horizon_days + 1)
+    ]
     return {
         "end_date": end_date,
         "predicted_dates": predicted_dates,

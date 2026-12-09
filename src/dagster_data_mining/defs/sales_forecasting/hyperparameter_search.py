@@ -16,6 +16,7 @@ Design:
   the on-disk best_so_far.json), both saved to the output dir.
 """
 
+import gc
 import itertools
 import json
 import logging
@@ -34,12 +35,15 @@ from xgboost import XGBRegressor
 from dagster_data_mining.defs.sales_forecasting.data_preparation import (
     PanelSizeLimitError,
     build_daily_panel,
+    build_main_category_daily_features,
 )
 from dagster_data_mining.defs.sales_forecasting.feature_engineering import (
     add_time_features,
 )
 from dagster_data_mining.defs.sales_forecasting.model import (
+    _series_key,
     calculate_metrics,
+    is_per_series_grain,
     select_model_features,
 )
 from dagster_data_mining.load_config import settings
@@ -177,6 +181,58 @@ def _score_fold(
     return metrics[key]
 
 
+def _score_fold_per_series(
+    params: dict[str, Any],
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    dimensions: list[str],
+) -> float:
+    """Score one fold for a PER-SERIES grain: one XGBRegressor per series.
+
+    Each series' model uses the same searched params; the fold score is the
+    pooled metric over ALL holdout rows (so series with more volume weigh
+    more, matching how the pooled model is scored).
+    """
+    all_preds = pd.Series(np.nan, index=test.index, dtype="float64")
+    train_groups = {
+        _series_key(key, dimensions): idx
+        for key, idx in train.groupby(
+            dimensions, observed=True, dropna=False
+        ).indices.items()
+    }
+    for key, test_idx in test.groupby(
+        dimensions, observed=True, dropna=False
+    ).indices.items():
+        skey = _series_key(key, dimensions)
+        train_idx = train_groups.get(skey)
+        test_sub = test.iloc[test_idx]
+        if train_idx is None:
+            all_preds.iloc[test_idx] = (
+                test_sub["rolling_mean_28"].clip(lower=0).to_numpy()
+            )
+            continue
+        train_sub = train.iloc[train_idx]
+        train_x, test_x = select_model_features(train_sub, test_sub, [])
+        model = _build_model(params)
+        model.fit(
+            train_x,
+            train_sub["units_sold"].to_numpy(dtype="float64"),
+            eval_set=[
+                (train_x, train_sub["units_sold"].to_numpy(dtype="float64")),
+                (test_x, test_sub["units_sold"].to_numpy(dtype="float64")),
+            ],
+            verbose=False,
+        )
+        all_preds.iloc[test_idx] = np.maximum(0, model.predict(test_x))
+        # Free the booster immediately: per-series folds fit one model per
+        # series and the OOM killer has hit long runs otherwise.
+        del model, train_x, test_x, train_sub, test_sub
+        gc.collect()
+    metrics = calculate_metrics(pd.Series(test["units_sold"]), all_preds)
+    key = HPS.scoring if HPS.scoring in metrics else "wape"
+    return metrics[key]
+
+
 def _append_trial_csv(row: dict[str, Any], path: Path) -> None:
     """Append one trial row to a CSV, writing the header only on first write."""
     import csv
@@ -293,6 +349,101 @@ def load_resume_rows(resume_dir: Path) -> dict[tuple, dict[str, Any]]:
     return rows
 
 
+def hpo_config_fingerprint() -> dict[str, Any]:
+    """Config fingerprint identifying "the same search" for auto-resume.
+
+    Two runs are interchangeable (completed trials reusable) only when every
+    knob that changes the trial space or the fit matches: the sampled combos
+    (search_type, n_trials, random_seed, params grid), the folds (cv_splits,
+    holdout_days), the budget (max_n_estimators, early_stopping_rounds),
+    scoring, grains and quick_mode.
+    """
+    return {
+        "search_type": HPS.search_type,
+        "n_trials": HPS.n_trials,
+        "random_seed": HPS.random_seed,
+        "scoring": HPS.scoring,
+        "cv_splits": HPS.cv_splits,
+        "holdout_days": HPS.holdout_days,
+        "grains": list(HPS.grains),
+        "early_stopping_rounds": HPS.early_stopping_rounds,
+        "max_n_estimators": HPS.max_n_estimators,
+        "params_grid": {k: list(v) for k, v in HPS.params.items()},
+        "quick_mode": bool(settings.forecasting.quick_mode),
+        # Changes the training panel itself, so trials computed under a
+        # different lookback are not comparable and must not be resumed.
+        "concept_lookback_days": settings.forecasting.concept_lookback_days,
+    }
+
+
+def find_auto_resume_trials(runs_root: Path) -> list[Path]:
+    """Locate ``trials.jsonl`` files of the most recent interrupted matching run.
+
+    A run counts as a candidate when each of its per-grain folders holds a
+    ``hpo_config.json`` whose stored fingerprint equals the current config and
+    a ``trials.jsonl``, but the run never COMPLETED. Completion markers:
+    ``best_hyperparameters.json`` or ``experiments.json`` in the folder itself
+    (flat / notebook per-grain layout), or ``experiments.json`` in the run-level
+    sibling ``runs/<run_name>/`` (grain-first layout writes the final artifacts
+    at run level, not per grain).
+
+    Only interrupted runs NEWER than the most recent COMPLETED run are
+    candidates — an interrupted run that predates a finished search is stale
+    (the finished run supersedes it), so the next run trains fresh. Among the
+    remaining candidates only the newest run folder (by timestamp name) is
+    returned, across all layout variants (grain-first, run-first, flat).
+    """
+    fp = hpo_config_fingerprint()
+    by_run: dict[str, list[Path]] = {}
+    completed_runs: list[str] = []
+    for cfg_path in runs_root.rglob("hpo_config.json"):
+        run_dir = cfg_path.parent
+        run_name = run_dir.name
+        if not RUN_FOLDER_RE.match(run_name):
+            continue
+        run_level = runs_root / run_name
+        completed = (
+            (run_dir / "best_hyperparameters.json").exists()
+            or (run_dir / "experiments.json").exists()
+            or (run_level / "experiments.json").exists()
+        )
+        if completed:
+            completed_runs.append(run_name)
+            continue  # run finished; nothing to resume
+        trials = run_dir / "trials.jsonl"
+        if not trials.exists():
+            continue
+        try:
+            stored = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if stored.get("config") != fp:
+            continue
+        by_run.setdefault(run_name, []).append(trials)
+    if not by_run:
+        return []
+    # Ignore interrupted runs that predate the last completed run — the
+    # completed search supersedes them, so a fresh full search is intended.
+    # Run-level folders (runs/<run>/) with experiments.json also mark a
+    # completed run, including runs from before hpo_config.json existed.
+    if runs_root.is_dir():
+        for child in runs_root.iterdir():
+            if (
+                RUN_FOLDER_RE.match(child.name)
+                and (child / "experiments.json").exists()
+            ):
+                completed_runs.append(child.name)
+    if completed_runs:
+        last_completed = max(completed_runs)
+        by_run = {
+            name: files for name, files in by_run.items() if name > last_completed
+        }
+        if not by_run:
+            return []
+    newest = sorted(by_run, reverse=True)[0]
+    return sorted(by_run[newest])
+
+
 def _write_json_atomic(data: dict[str, Any], path: Path) -> None:
     """Write JSON atomically (temp file + rename) so readers never see a partial file."""
     import json as _json
@@ -310,6 +461,9 @@ def search_grain(
     grain: str,
     dimensions: list[str],
     *,
+    po_features: pd.DataFrame | None = None,
+    taxonomy_static: pd.DataFrame | None = None,
+    pp_static: pd.DataFrame | None = None,
     progress_dir: Path | None = None,
     log: Any = None,
     on_trial: Callable[[dict[str, Any]], None] | None = None,
@@ -358,6 +512,18 @@ def search_grain(
 
     if "pickup_point" in dimensions:
         panel = panel.merge(pp_features, on=["date", "pickup_point"], how="left")
+        if po_features is not None:
+            panel = panel.merge(po_features, on=["date", "pickup_point"], how="left")
+        if pp_static is not None:
+            panel = panel.merge(pp_static, on="pickup_point", how="left")
+    if "main_category" in dimensions:
+        panel = panel.merge(
+            build_main_category_daily_features(level_sales),
+            on=["date", "main_category"],
+            how="left",
+        )
+        if taxonomy_static is not None:
+            panel = panel.merge(taxonomy_static, on="main_category", how="left")
     if supply_features is not None:
         panel = panel.merge(supply_features, on="date", how="left")
     featured = add_time_features(panel, dimensions)
@@ -375,6 +541,8 @@ def search_grain(
                 train["units_sold"].to_numpy(dtype="float64"),
                 test_x,
                 test["units_sold"].to_numpy(dtype="float64"),
+                train,
+                test,
             )
         )
 
@@ -468,11 +636,16 @@ def search_grain(
                 )
             else:
                 fold_scores = []
-                for fold_idx, (train_x, train_y, test_x, test_y) in enumerate(
-                    fold_data, start=1
-                ):
-                    model = _build_model(combo)
-                    score = _score_fold(model, train_x, train_y, test_x, test_y)
+                per_series = is_per_series_grain(grain)
+                for fold_idx, fold in enumerate(fold_data, start=1):
+                    train_x, train_y, test_x, test_y = fold[:4]
+                    if per_series:
+                        score = _score_fold_per_series(
+                            combo, fold[4], fold[5], dimensions
+                        )
+                    else:
+                        model = _build_model(combo)
+                        score = _score_fold(model, train_x, train_y, test_x, test_y)
                     if math.isnan(score):
                         score = float("inf")
                     fold_scores.append(score)

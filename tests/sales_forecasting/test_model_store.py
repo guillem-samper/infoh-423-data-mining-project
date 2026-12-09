@@ -52,18 +52,28 @@ class SaveLoadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             p1 = save_model_version(
-                root, "pickup_point", run_timestamp="2026-12-01T10:00:00+00:00",
-                run_id="aaaa1111bbbb", payload=_payload(), metadata=_metadata(),
+                root,
+                "pickup_point",
+                run_timestamp="2026-12-01T10:00:00+00:00",
+                run_id="aaaa1111bbbb",
+                payload=_payload(),
+                metadata=_metadata(),
             )
             p2 = save_model_version(
-                root, "pickup_point", run_timestamp="2026-12-02T11:00:00+00:00",
-                run_id="cccc2222dddd", payload=_payload(), metadata=_metadata(),
+                root,
+                "pickup_point",
+                run_timestamp="2026-12-02T11:00:00+00:00",
+                run_id="cccc2222dddd",
+                payload=_payload(),
+                metadata=_metadata(),
             )
             self.assertEqual(p1["version"], "2026-12-01_10-00-00_aaaa1111")
             self.assertEqual(p2["version"], "2026-12-02_11-00-00_cccc2222")
 
             versions = list_model_versions(root, "pickup_point")
-            self.assertEqual([v["version"] for v in versions], [p1["version"], p2["version"]])
+            self.assertEqual(
+                [v["version"] for v in versions], [p1["version"], p2["version"]]
+            )
 
             # latest.json points at the newer version; files exist on disk.
             latest = json.loads((root / "pickup_point" / "latest.json").read_text())
@@ -74,7 +84,9 @@ class SaveLoadTests(unittest.TestCase):
 
             payload, metadata = load_model(root, "pickup_point", "latest")
             self.assertEqual(metadata["version"], p2["version"])
-            self.assertEqual(metadata["targets"]["point"]["holdout_metrics"]["wape"], 0.1)
+            self.assertEqual(
+                metadata["targets"]["point"]["holdout_metrics"]["wape"], 0.1
+            )
             self.assertIsInstance(payload["targets"]["point"]["model"], ConstantModel)
             self.assertEqual(payload["feature_names"], ["lag_1", "day_of_week"])
 
@@ -99,20 +111,39 @@ class SaveLoadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             save_model_version(
-                root, "m", run_timestamp="2026-12-01T10:00:00+00:00",
-                run_id="aaaa1111", payload=_payload(), metadata={"grain": "m"},
+                root,
+                "m",
+                run_timestamp="2026-12-01T10:00:00+00:00",
+                run_id="aaaa1111",
+                payload=_payload(),
+                metadata={"grain": "m"},
             )
             save_model_version(
-                root, "m", run_timestamp="2026-12-02T10:00:00+00:00",
-                run_id="bbbb2222", payload=_payload(), metadata={"grain": "m"},
+                root,
+                "m",
+                run_timestamp="2026-12-02T10:00:00+00:00",
+                run_id="bbbb2222",
+                payload=_payload(),
+                metadata={"grain": "m"},
             )
             save_model_version(
-                root, "m", run_timestamp="2026-12-02T10:00:00+00:00",
-                run_id="cccc3333", payload=_payload(), metadata={"grain": "m"},
+                root,
+                "m",
+                run_timestamp="2026-12-02T10:00:00+00:00",
+                run_id="cccc3333",
+                payload=_payload(),
+                metadata={"grain": "m"},
             )
-            self.assertEqual(resolve_version(root, "m", "latest"), "2026-12-02_10-00-00_cccc3333")
-            self.assertEqual(resolve_version(root, "m", "2026-12-01"), "2026-12-01_10-00-00_aaaa1111")
-            self.assertEqual(resolve_version(root, "m", "2026-12-02_10-00-00_bbbb2222"), "2026-12-02_10-00-00_bbbb2222")
+            self.assertEqual(
+                resolve_version(root, "m", "latest"), "2026-12-02_10-00-00_cccc3333"
+            )
+            self.assertEqual(
+                resolve_version(root, "m", "2026-12-01"), "2026-12-01_10-00-00_aaaa1111"
+            )
+            self.assertEqual(
+                resolve_version(root, "m", "2026-12-02_10-00-00_bbbb2222"),
+                "2026-12-02_10-00-00_bbbb2222",
+            )
             with self.assertRaises(ValueError):  # ambiguous prefix
                 resolve_version(root, "m", "2026-12-02_10-00-00")
             with self.assertRaises(ValueError):  # not found
@@ -124,8 +155,12 @@ class SaveLoadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             p = save_model_version(
-                root, "m", run_timestamp="2026-12-01T10:00:00+00:00",
-                run_id="aaaa1111", payload=_payload(), metadata={"grain": "m"},
+                root,
+                "m",
+                run_timestamp="2026-12-01T10:00:00+00:00",
+                run_id="aaaa1111",
+                payload=_payload(),
+                metadata={"grain": "m"},
             )
             (root / "m" / p["model_file"]).unlink()
             with self.assertRaises(ValueError):
@@ -180,7 +215,9 @@ class ValidateInferenceInputTests(unittest.TestCase):
     def test_empty_panel_raises(self):
         payload, meta = self._payload_meta()
         with self.assertRaises(ValueError):
-            validate_inference_input(self._featured().iloc[0:0], payload, meta, horizon_days=7)
+            validate_inference_input(
+                self._featured().iloc[0:0], payload, meta, horizon_days=7
+            )
 
     def test_stale_data_raises(self):
         payload, meta = self._payload_meta()

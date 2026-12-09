@@ -124,4 +124,3 @@ class PerGrainTableTests(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx:
             Settings(**data)
         self.assertIn("not_a_model", str(ctx.exception))
-
