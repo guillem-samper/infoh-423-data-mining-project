@@ -33,6 +33,13 @@ raw_product_snapshots ─► prep_product_snapshots ─► prep_supply_features 
                                             (optional regressor: train_forecast / hpo_forecast / infer_forecast / report_forecast_run)
 ```
 
+> **Note on the regressor:** the code also contains a units-sold *regressor*
+> (`train_forecast` / `infer_forecast` / `hpo_forecast`, XGBoost `count:poisson`),
+> but it is **not used**: `[model].models_to_train = []` in `config/config.toml`
+> disables it by default. The **validated pipeline is the demand-classification
+> one** (`train_demand_classification` → `infer_demand_classification`, under
+> `[classification]`) — use that for results and dashboards.
+
 Detailed documentation per workstream is in `documentation/`
 (`3.data_cleaning.md`, `4.daily_sales_forecasting.md`, `5.products_bought_together.md`,
 plus the classification-focused `workstream_3_demand_classification_report.md`).
@@ -68,17 +75,36 @@ python3 -m venv .venv
 pip install -e ".[forecasting]" dagster-dg-cli dagster-webserver
 ```
 
-### Running the project UI
+### Running Dagster
 
-Start Dagster and the project-wide Streamlit app together:
+Start the Dagster UI (all assets, jobs, the daily schedule, and sensors are
+auto-discovered from `src/dagster_data_mining/defs/`):
+
+```bash
+dg dev
+```
+
+Open http://localhost:3000. Run from the activated virtual environment
+(`source .venv/bin/activate`), or prefix with the venv, e.g.
+`.venv/bin/dg dev`.
+
+### Running Dagster + the Streamlit UI together
+
+To also get the project-wide Streamlit app (sidebar pages for product
+associations, the data-quality report, and daily sales forecasting), start
+both with one command:
 
 ```bash
 python -m project_app.run_app
 ```
 
-Dagster is available at http://localhost:3000 and Streamlit at
-http://localhost:8501. The Streamlit sidebar contains separate pages for
-product associations, the data-quality report, and daily sales forecasting.
+This launches `dg dev` and Streamlit together: Dagster at
+http://localhost:3000 and Streamlit at http://localhost:8501. Press Ctrl+C to
+stop both. (Both commands verified working: Dagster and Streamlit answered
+HTTP 200 on their ports.) Run it with the project's virtual environment
+activated so `project_app` is importable, e.g. `.venv/bin/python -m
+project_app.run_app`.
+
 Add a workstream page as a new Python file under `src/project_app/pages/`;
 Streamlit discovers pages in that directory automatically. Dagster remains
 the orchestrator for data assets and jobs.
@@ -122,9 +148,7 @@ matching snapshot; the Streamlit page reads that snapshot rather than mixing
 independent latest inference outputs. See
 [Daily Sales Forecasting](documentation/4.daily_sales_forecasting.md) for details.
 
-A read-only Streamlit dashboard combining both workstream-3 streams — pickup-point
-units-sold regression and main-category demand classification — from the latest
-Dagster run and served inference outputs:
+## Tests
 
 ```bash
 .venv/bin/python -m pytest tests -q
