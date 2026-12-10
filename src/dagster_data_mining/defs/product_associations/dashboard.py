@@ -21,6 +21,7 @@ import streamlit.components.v1 as components
 from dagster_data_mining.defs.product_associations.pipeline import ROOT
 from dagster_data_mining.defs.product_associations.service import filter_direct_ancestor_rules, list_rule_runs, load_catalogue
 from dagster_data_mining.load_config import settings
+from project_app.theme import apply_app_theme
 
 
 basket_search = components.declare_component("basket_search", path=str(Path(__file__).with_name("basket_search")))
@@ -432,7 +433,7 @@ def run_dashboard() -> None:
     Returns: None.
     """
     st.set_page_config(page_title="Products bought together", layout="wide")
-    st.markdown("<style>[data-testid='stMainBlockContainer'] {padding-top: 2rem;} h1 {font-size: 1.9rem !important;} h2 {font-size: 1.4rem !important;}</style>", unsafe_allow_html=True)
+    apply_app_theme()
     st.title("Products bought together")
     runs = list_rule_runs(ROOT)
     if not runs:

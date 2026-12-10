@@ -35,6 +35,7 @@ figures_sample_rows = 2000
 
 max_rows_panel = 5_000_000
 concept_lookback_days = 240
+pickup_point_locations_simulated = true
 
 # Maximum temporal holdout (calendar days) for the train/test evaluation.
 holdout_days = 56
@@ -123,6 +124,55 @@ snapshot_columns = [
 "b73fc63876e68b0b" = "Pickup point 22"
 "213485bdd1fef517" = "Pickup point 23"
 "cf9122e336ffe78c" = "Pickup point 24"
+
+# Simulated assignment of forecast IDs to OSM-geocoded addresses, shuffled with seed 423.
+[forecasting.pickup_point_coordinates]
+"921c577da2e00dc7" = [50.8730407, 4.3886169]
+"545ae77e2a832964" = [50.8719239, 4.4002308]
+"b73fc63876e68b0b" = [50.8637197, 4.3418383]
+"2542941672fd21b8" = [50.8480418, 4.3993545]
+"b230cb3e84c725e3" = [50.8519863, 4.3460347]
+"78a2806cc9346b6e" = [50.8981159, 4.3590871]
+"1a1c842a643d33ce" = [50.8445463, 4.4149853]
+"213485bdd1fef517" = [50.8183841, 4.3637888]
+"142edab1280b2246" = [50.8806616, 4.3294905]
+"f8aa98ac894848ac" = [50.8748198, 4.3002689]
+"cbcb62162e461101" = [50.8239997, 4.4009288]
+"18a21561ec87a9b3" = [50.8331611, 4.4028681]
+"0e7ecfc90eb1dd42" = [50.8407084, 4.4629135]
+"48db013424cf43ec" = [50.8255888, 4.3762997]
+"b3233bd3323f1aee" = [50.8320514, 4.3445797]
+"cf9122e336ffe78c" = [50.8309328, 4.3463204]
+"c725efe5d28aff6d" = [50.8169383, 4.3886901]
+"092a6887b4c84db6" = [50.8337147, 4.3665543]
+"588107787914e4be" = [50.8265714, 4.3998621]
+"f46feb23542f588a" = [50.8162101, 4.3398055]
+"be903990255560d6" = [50.7958449, 4.3464323]
+"f4be5324d14ecdea" = [50.8039451, 4.3364077]
+
+[forecasting.pickup_point_location_names]
+"921c577da2e00dc7" = "Helmet, Rue Richard Vandevelde 42"
+"545ae77e2a832964" = "Henri Conscience, Avenue Henri Conscience 178"
+"b73fc63876e68b0b" = "Rue Vandenboogaerde 108"
+"2542941672fd21b8" = "Plasky, Avenue de Roodebeek 95"
+"b230cb3e84c725e3" = "Dansaert, Rue de Flandre 76"
+"78a2806cc9346b6e" = "De Wand, Rue de Wand 58"
+"1a1c842a643d33ce" = "Georges Henri, Avenue Georges Henri 214"
+"213485bdd1fef517" = "Bascule, Chaussee de Waterloo 588"
+"142edab1280b2246" = "Cardinal Mercier, Place Cardinal Mercier 40"
+"f8aa98ac894848ac" = "Reine Paola, Place Reine Paola 1"
+"cbcb62162e461101" = "Hankar, Chaussee de Wavre 1048"
+"18a21561ec87a9b3" = "Thieffry, Rue de l'Escadron 6"
+"0e7ecfc90eb1dd42" = "Stockel, Rue de l'Eglise 95"
+"48db013424cf43ec" = "Ziekenhuis van Elsene, Chaussee de Boondael 72"
+"b3233bd3323f1aee" = "Porte de Hal, Chaussee de Waterloo 11"
+"cf9122e336ffe78c" = "Parvis de Saint-Gilles, Rue Jourdan 203"
+"c725efe5d28aff6d" = "Cim d'Ix / ULB, Chaussee de Boondael 431"
+"092a6887b4c84db6" = "Fernand Cocq, Rue de la Tulipe 4"
+"588107787914e4be" = "Etterbeek, Rue des Peres Blancs 4"
+"f46feb23542f588a" = "Altitude 100, Chaussee d'Alsemberg 339"
+"be903990255560d6" = "Dieweg, Dieweg 114"
+"f4be5324d14ecdea" = "Xavier De Bue, Chaussee d'Alsemberg 749"
 
 [feature_engineering]
 # Lags of units_sold per series (shifted, so no leakage). 7/14/21/28 capture

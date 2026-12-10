@@ -327,7 +327,7 @@ def _next_day_proba_fig(
     """Stacked class probabilities for the first forecast day, top categories."""
     first_day = clf["date"].min()
     day = clf[clf["date"] == first_day].copy()
-    proba_cols = [f"p_{name}" for name in class_names]
+    proba_cols = [f"p_{name}" for name in class_names if f"p_{name}" in day.columns]
     day = day.sort_values(
         by=proba_cols[-1] if proba_cols else "predicted_class_id", ascending=False
     ).head(top_n)
@@ -616,7 +616,7 @@ def demand_outlook_dashboard(
             return list(cfg_names)
         return [
             id_name.get(i) or (cfg_names[i] if i < len(cfg_names) else f"class_{i}")
-            for i in range(max(id_name) + 1)
+            for i in range(max(max(id_name) + 1, len(cfg_names)))
         ]
 
     id_name: dict[int, str] = {}
@@ -795,6 +795,21 @@ def demand_outlook_dashboard(
     stable_html = base / "demand_outlook_dashboard.html"
     stable_html.write_text(html, encoding="utf-8")
 
+    snapshot_dir = dash_dir / f"snapshot_{run_stamp['run_id']}"
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_files = {
+        "categories": "categories.parquet",
+        "mix": "recent_mix.parquet",
+    }
+    primary.to_parquet(snapshot_dir / snapshot_files["categories"], index=False)
+    mix.to_parquet(snapshot_dir / snapshot_files["mix"], index=False)
+    if primary_pp is not None:
+        snapshot_files["pickup_points"] = "pickup_points.parquet"
+        primary_pp.to_parquet(snapshot_dir / snapshot_files["pickup_points"], index=False)
+    if has_regressor:
+        snapshot_files["regression"] = "regression.parquet"
+        pp.to_parquet(snapshot_dir / snapshot_files["regression"], index=False)
+
     summary = {
         "generated_at": generated_at,
         "run_id": run_stamp["run_id"],
@@ -805,9 +820,17 @@ def demand_outlook_dashboard(
         "model_quality": quality,
         "dashboard_html": str(run_html),
         "latest_copy": str(stable_html),
+        "snapshot_dir": str(snapshot_dir),
+        "snapshot_files": snapshot_files,
+        "category_variant": variant_label,
+        "pickup_point_variant": pp_variant_label if primary_pp is not None else None,
+        "category_class_names": class_names,
+        "pickup_point_class_names": pp_class_names,
     }
     pointer_file = base / "demand_outlook_dashboard_latest.json"
-    pointer_file.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    temporary_pointer = pointer_file.with_name(f"{pointer_file.name}.{run_stamp['run_id']}.tmp")
+    temporary_pointer.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    temporary_pointer.replace(pointer_file)
 
     context.log.info(
         "Demand outlook dashboard -> %s (stable copy %s, %.1f MB)",

@@ -1,0 +1,5 @@
+from dagster_data_mining.load_config import settings
+from project_app.data_quality_view import render_data_quality_page
+
+
+render_data_quality_page(settings.paths.data_quality_output_dir)

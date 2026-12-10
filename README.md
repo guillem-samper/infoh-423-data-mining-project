@@ -68,16 +68,20 @@ python3 -m venv .venv
 pip install -e ".[forecasting]" dagster-dg-cli dagster-webserver
 ```
 
-### Running Dagster
+### Running the project UI
 
-Start the Dagster UI:
+Start Dagster and the project-wide Streamlit app together:
 
 ```bash
-dg dev
+python -m project_app.run_app
 ```
 
-Open http://localhost:3000 — all assets, jobs, the daily schedule, and sensors are
-auto-discovered from `src/dagster_data_mining/defs/` via `definitions.py`.
+Dagster is available at http://localhost:3000 and Streamlit at
+http://localhost:8501. The Streamlit sidebar contains separate pages for
+product associations, the data-quality report, and daily sales forecasting.
+Add a workstream page as a new Python file under `src/project_app/pages/`;
+Streamlit discovers pages in that directory automatically. Dagster remains
+the orchestrator for data assets and jobs.
 
 To run the demand-classification flow end to end (Dagster executes upstream assets in
 dependency order automatically):
@@ -106,7 +110,21 @@ uv run --extra forecasting python -m analysis.workstream_3_rolling_backtest \
   --require-xgboost
 ```
 
-### Tests
+The rolling backtest applies early stopping within each training fold and
+writes fold metrics, predictions, and the settings/selected round counts to
+the output directory.
+
+## Combined forecast dashboard (workstream 3)
+
+A demand outlook is available in the project app's **Daily Sales Forecasting**
+page. Materializing `demand_outlook_dashboard` writes the HTML report and a
+matching snapshot; the Streamlit page reads that snapshot rather than mixing
+independent latest inference outputs. See
+[Daily Sales Forecasting](documentation/4.daily_sales_forecasting.md) for details.
+
+A read-only Streamlit dashboard combining both workstream-3 streams — pickup-point
+units-sold regression and main-category demand classification — from the latest
+Dagster run and served inference outputs:
 
 ```bash
 .venv/bin/python -m pytest tests -q

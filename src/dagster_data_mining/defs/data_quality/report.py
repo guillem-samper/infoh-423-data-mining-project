@@ -42,26 +42,26 @@ logger = logging.getLogger(__name__)
 # tweak the hex values here (and the CSS variables below) to match exactly.
 # ---------------------------------------------------------------------------
 
-GREEN_DARK = "#17402B"
+GREEN_DARK = "#2E2E2A"
 GREEN = "#2F7D52"
-GREEN_MID = "#5E9E78"
-GREEN_SOFT = "#E5F0E9"
-CHARCOAL = "#2B2D2B"
+GREEN_MID = GREEN
+GREEN_SOFT = "#F4F0E6"
+CHARCOAL = "#2E2E2A"
 WARM_GREY = "#8C8A82"
-WARM_GREY_LIGHT = "#D9D6CC"
-INK = "#2A2B29"
+WARM_GREY_LIGHT = "#ECE8DC"
+INK = "#2E2E2A"
 MUTED = "#6B6963"
 LINE = "#E5E2D9"
-AMBER = "#D9A21B"
-RED = "#C4553F"
-ACCENT = "#F2C200"  # brand yellow: used only as a thin accent line
+AMBER = "#A98F00"
+RED = "#B44B30"
+ACCENT = "#FFDE14"
 
 STATUS_COLORS = {
     "Sales with Stock Remaining": GREEN,
     "No Sales / Stock Remaining": AMBER,
     "Sold Out (Censored Demand)": RED,
-    "No Sales / Stock Unaccounted": "#7A5C8E",
-    "No Stock": "#565956",
+    "No Sales / Stock Unaccounted": WARM_GREY,
+    "No Stock": WARM_GREY,
     "Unknown Stock": WARM_GREY_LIGHT,
 }
 
@@ -169,13 +169,17 @@ PRETTY_NAMES = {
     "clean_pickup_orders": "Pickup-point orders",
     "clean_product_snapshots": "Product snapshots",
     "clean_product_reference": "Product reference",
+    "prep_customers": "Customer orders",
+    "prep_pickup_orders": "Pickup-point orders",
+    "prep_product_snapshots": "Product snapshots",
+    "prep_product_reference": "Product reference",
 }
 
 _FONT = "'Nunito Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif"
 _PLOTLY_CONFIG = {"displayModeBar": False, "responsive": True}
 _PLOTLY_TEMPLATE = go.layout.Template(
     layout=go.Layout(
-        colorway=[GREEN, WARM_GREY, CHARCOAL, GREEN_MID, AMBER],
+        colorway=[INK, AMBER, WARM_GREY, GREEN, RED],
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font={"family": _FONT, "color": "#45453f", "size": 12},
@@ -477,12 +481,13 @@ def fig_missing_before_after(
 ) -> go.Figure:
     """Share of missing cells before vs after cleaning, per dataset.
 
-    ``raw_profiles`` is keyed by raw name, ``clean_profiles`` by clean name;
-    the raw twin of ``clean_x`` is ``raw_x``. Share = missing cells / all cells.
+    ``raw_profiles`` is keyed by raw name, ``clean_profiles`` by prep name;
+    the raw twin of ``prep_x`` is ``raw_x``. Share = missing cells / all cells.
     """
     labels, before, after = [], [], []
     for clean_name, prof in clean_profiles.items():
-        raw_prof = raw_profiles.get(clean_name.replace("clean_", "raw_", 1))
+        raw_name = clean_name.removeprefix("prep_").removeprefix("clean_")
+        raw_prof = raw_profiles.get(f"raw_{raw_name}")
         if raw_prof is None:
             continue
         labels.append(pretty(clean_name))
@@ -660,6 +665,17 @@ def _status_donut(counts: pd.Series, unit_label: str, title: str) -> go.Figure:
     return fig
 
 
+def availability_note_html() -> str:
+    """Return the shared availability-coverage caveat as an HTML fragment."""
+    return callout_html(
+        "<b>How to read this section.</b> Only product-days that appear in the snapshots are observed. "
+        "A product with no snapshot on a given date has no row here, and that gap cannot be told apart "
+        "from the product simply not being on the app that day. Statuses describe observed stock and "
+        "sales, not demand: <b>Zero starting stock</b> is a recorded zero, <b>Stock unknown</b> means the "
+        "stock fields were missing in the source, and <b>Sold out</b> means demand was at least what was sold."
+    )
+
+
 def availability_stats_html(avail: pd.DataFrame, branch: pd.DataFrame) -> str:
     """Header KPI chips for the availability section + the coverage limitation note."""
     stats = [
@@ -685,14 +701,7 @@ def availability_stats_html(avail: pd.DataFrame, branch: pd.DataFrame) -> str:
         f'<div class="sub">{html.escape(label)}</div></div>'
         for value, label in stats
     )
-    note = callout_html(
-        "<b>How to read this section.</b> Only product-days that appear in the snapshots are observed. "
-        "A product with no snapshot on a given date has no row here, and that gap cannot be told apart "
-        "from the product simply not being on the app that day. Statuses describe observed stock and "
-        "sales, not demand: <b>Zero starting stock</b> is a recorded zero, <b>Stock unknown</b> means the "
-        "stock fields were missing in the source, and <b>Sold out</b> means demand was at least what was sold."
-    )
-    return f'<div class="kpi-grid">{chips}</div>{note}'
+    return f'<div class="kpi-grid">{chips}</div>{availability_note_html()}'
 
 
 def fig_status_counts(availability: pd.DataFrame) -> go.Figure:
@@ -1185,13 +1194,17 @@ def _insight_card(tone: str, title: str, body: str) -> str:
     )
 
 
+def _insight_record(tone: str, title: str, body: str) -> dict[str, str]:
+    return {"tone": tone, "title": title, "body": body}
+
+
 def _reliability_findings(
     overview: list[dict[str, Any]],
     clean_profiles: dict[str, dict[str, Any]],
     issues_by_dataset: dict[str, dict[str, Any]],
     validation: pd.DataFrame,
-) -> list[str]:
-    cards: list[str] = []
+) -> list[dict[str, str]]:
+    cards: list[dict[str, str]] = []
 
     # 1. Overall retention.
     total_raw = sum(r["rows_before"] for r in overview)
@@ -1199,7 +1212,7 @@ def _reliability_findings(
     if total_raw and total_removed > 0:
         largest = max(overview, key=lambda r: r["rows_removed"])
         cards.append(
-            _insight_card(
+            _insight_record(
                 "info",
                 f"{100 * (total_raw - total_removed) / total_raw:.1f}% of raw rows were kept",
                 f"Cleaning dropped {total_removed:,} of {total_raw:,} rows across the source tables. "
@@ -1218,7 +1231,7 @@ def _reliability_findings(
         agg, r = max(merged, key=lambda t: t[0])
         rem = r["rows_removed"]
         cards.append(
-            _insight_card(
+            _insight_record(
                 "info",
                 f"{pretty(r['dataset'])}: about {agg / rem:.0%} of dropped rows are merged duplicates",
                 f"Roughly {agg:,} of the {rem:,} rows dropped were duplicate records folded into a single row, "
@@ -1245,7 +1258,7 @@ def _reliability_findings(
         _, name, items = best
         listed = "; ".join(f"{label}: {v:,}" for v, label in items[:3])
         cards.append(
-            _insight_card(
+            _insight_record(
                 "watch",
                 f"{pretty(name)}: duplicate records often disagree on key values",
                 f"Duplicate groups whose copies carried different values: {listed}. "
@@ -1259,7 +1272,7 @@ def _reliability_findings(
     if total_checks:
         if failed.empty:
             cards.append(
-                _insight_card(
+                _insight_record(
                     "good",
                     f"All {total_checks} validation checks passed",
                     "Independent checks on the cleaned tables found no failing rows.",
@@ -1286,7 +1299,7 @@ def _reliability_findings(
                     )
                     break
             cards.append(
-                _insight_card(
+                _insight_record(
                     "alert",
                     f"{len(failed)} of {total_checks} validation checks failed",
                     body,
@@ -1302,7 +1315,7 @@ def _reliability_findings(
                 for c, v in sorted(miss.items(), key=lambda kv: -kv[1])[:3]
             )
             cards.append(
-                _insight_card(
+                _insight_record(
                     "watch",
                     f"{pretty(name)}: {sum(miss.values()):,} values are still missing",
                     f"Mostly in {top}. Cleaning leaves these blank, so models and reports built on "
@@ -1311,7 +1324,7 @@ def _reliability_findings(
             )
         if prof["duplicate_key_rows"]:
             cards.append(
-                _insight_card(
+                _insight_record(
                     "alert",
                     f"{pretty(name)}: {prof['duplicate_key_rows']:,} duplicate keys remain",
                     "The business key should be unique after cleaning; investigate before using this table.",
@@ -1320,8 +1333,8 @@ def _reliability_findings(
     return cards
 
 
-def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[str]:
-    cards: list[str] = []
+def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[dict[str, str]]:
+    cards: list[dict[str, str]] = []
 
     def guarded(fn) -> None:
         try:
@@ -1331,12 +1344,12 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
         except Exception:  # an insight must never break the report
             logger.warning("Skipped key finding %s", fn.__name__, exc_info=True)
 
-    def status_mix() -> str:
+    def status_mix() -> dict[str, str]:
         share = avail["status"].value_counts(normalize=True) * 100
         so = float(share.get("Sold Out (Censored Demand)", 0))
         zs = float(share.get("No Stock", 0))
         ns = float(share.get("No Sales / Stock Remaining", 0))
-        return _insight_card(
+        return _insight_record(
             "info",
             f"{so:.1f}% of product-days end sold out",
             f"On those days sales are capped by supply, so observed sales understate demand. "
@@ -1344,7 +1357,7 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
             "those are the days where weak demand, not missing stock, is the more plausible explanation.",
         )
 
-    def coverage() -> str | None:
+    def coverage() -> dict[str, str] | None:
         wk = avail.groupby(pd.Grouper(key="snapshot_date", freq="W")).size()
         if len(wk) < 6:
             return None
@@ -1352,20 +1365,20 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
         lo, hi = int(inner.min()), int(inner.max())
         ratio = hi / max(lo, 1)
         if ratio <= 1.5:
-            return _insight_card(
+            return _insight_record(
                 "good",
                 "Weekly snapshot coverage is stable",
                 f"Between {lo:,} and {hi:,} observed product-days per week (partial first and last weeks "
                 "excluded), so status shares can be compared from week to week.",
             )
-        return _insight_card(
+        return _insight_record(
             "watch",
             f"Weekly snapshot coverage varies {ratio:.1f}-fold",
             f"Observed product-days per week range from {lo:,} to {hi:,}. A drop in coverage can look like "
             "a change in availability, so read the status-over-time chart together with the coverage chart.",
         )
 
-    def weekday() -> str:
+    def weekday() -> dict[str, str]:
         day = avail["snapshot_date"].dt.day_name()
         rate = (
             avail["status"].isin(_UNAVAILABLE).groupby(day).mean().reindex(_WEEKDAYS)
@@ -1373,27 +1386,27 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
         ).dropna()
         hi_d, lo_d = rate.idxmax(), rate.idxmin()
         if rate.max() - rate.min() >= 2:
-            return _insight_card(
+            return _insight_record(
                 "info",
                 f"Unavailability is highest on {hi_d}s",
                 f"{rate[hi_d]:.1f}% of product-days on {hi_d}s are sold out or at zero stock, against "
                 f"{rate[lo_d]:.1f}% on {lo_d}s. Worth comparing with supplier delivery days.",
             )
-        return _insight_card(
+        return _insight_record(
             "info",
             "Unavailability is similar on every weekday",
             f"Between {rate.min():.1f}% and {rate.max():.1f}% of product-days are sold out or at zero stock, "
             "with no weekday standing out.",
         )
 
-    def branches() -> str | None:
+    def branches() -> dict[str, str] | None:
         tab = _branch_table(branch, 200)
         if len(tab) < 10:
             return None
         med = float(tab["unavailable_pct"].median())
         p90 = float(tab["unavailable_pct"].quantile(0.9))
         worst = tab["unavailable_pct"].idxmax()
-        return _insight_card(
+        return _insight_record(
             "watch" if p90 > 1.5 * med else "info",
             "Unavailability differs widely between branches",
             f"The median branch is sold out or at zero stock on {med:.1f}% of its observed days; "
@@ -1402,7 +1415,7 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
             "The all-branch view hides these differences.",
         )
 
-    def sellthrough() -> str | None:
+    def sellthrough() -> dict[str, str] | None:
         top_n = settings.data_quality.availability_sellthrough_top_n
         cat = avail.groupby("main_category", dropna=False).agg(
             sold=("units_sold", "sum"), start=("start_stock", "sum")
@@ -1411,7 +1424,7 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
         if len(cat) < 2:
             return None
         ratio = 100 * cat["sold"] / cat["start"]
-        return _insight_card(
+        return _insight_record(
             "info",
             f"Daily sell-through ranges from {ratio.min():.1f}% to {ratio.max():.1f}% across categories",
             f"{ratio.idxmax()} sells through the largest share of its daily stock and {ratio.idxmin()} the "
@@ -1419,7 +1432,7 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
             "builds up.",
         )
 
-    def discounts() -> str | None:
+    def discounts() -> dict[str, str] | None:
         df = avail.dropna(subset=["avg_old_price", "avg_new_price", "main_category"])
         if len(df) > 200_000:
             df = df.sample(200_000, random_state=42)
@@ -1435,15 +1448,33 @@ def _availability_findings(avail: pd.DataFrame, branch: pd.DataFrame) -> list[st
                 f"shallowest: {by_cat['median'].idxmin()} ({by_cat['median'].min():.0f}%). "
             )
         text += "Prices are averaged across branches before the discount is computed."
-        return _insight_card(
-            "info",
-            f"Median discount is {df['disc'].median():.0f}% off the original price",
-            text,
+        return _insight_record(
+            "info", f"Median discount is {df['disc'].median():.0f}% off the original price", text
         )
 
     for fn in (status_mix, coverage, weekday, branches, sellthrough, discounts):
         guarded(fn)
     return cards
+
+
+def key_findings_data(
+    overview: list[dict[str, Any]],
+    clean_profiles: dict[str, dict[str, Any]],
+    issues_by_dataset: dict[str, dict[str, Any]],
+    validation: pd.DataFrame,
+    avail: pd.DataFrame,
+    branch: pd.DataFrame,
+) -> list[dict[str, Any]]:
+    """Return auto-generated findings as structured data for UI renderers.
+
+    Every figure is derived at build time, so the text updates with each
+    pipeline run. Tone values are good, info, watch or alert.
+    """
+    groups = (
+        ("Data reliability", _reliability_findings(overview, clean_profiles, issues_by_dataset, validation)),
+        ("Availability", _availability_findings(avail, branch)),
+    )
+    return [{"heading": heading, "cards": cards} for heading, cards in groups if cards]
 
 
 def key_findings_html(
@@ -1454,28 +1485,29 @@ def key_findings_html(
     avail: pd.DataFrame,
     branch: pd.DataFrame,
 ) -> str:
-    """Auto-generated findings computed from the data of this run.
+    """Render the data-derived key findings in the standalone HTML report.
 
-    Every figure is derived at build time, so the text updates with each
-    pipeline run. Cards are colour-coded: green = healthy, grey = context,
-    amber = review, red = needs action.
+    Args:
+        overview: Raw-to-clean row counts by dataset.
+        clean_profiles: Missingness and duplicate-key profiles after cleaning.
+        issues_by_dataset: Per-rule counts from each cleaning asset.
+        validation: Independent post-cleaning validation results.
+        avail: Product-day availability table.
+        branch: Branch-day availability table.
+
+    Process:
+        Render the same structured finding records used by the Streamlit UI.
+
+    Returns:
+        HTML fragments for the findings section.
     """
-    groups = (
-        (
-            "Data reliability",
-            _reliability_findings(
-                overview, clean_profiles, issues_by_dataset, validation
-            ),
-        ),
-        ("Availability", _availability_findings(avail, branch)),
-    )
     out = []
-    for title, cards in groups:
-        if cards:
-            out.append(
-                f'<div class="insight-group">{html.escape(title)}</div>'
-                f'<div class="insight-grid">{"".join(cards)}</div>'
-            )
+    for group in key_findings_data(overview, clean_profiles, issues_by_dataset, validation, avail, branch):
+        cards = "".join(_insight_card(**card) for card in group["cards"])
+        out.append(
+            f'<div class="insight-group">{html.escape(group["heading"])}</div>'
+            f'<div class="insight-grid">{cards}</div>'
+        )
     return "".join(out)
 
 
@@ -1527,7 +1559,7 @@ def cleaning_effect_table(
     rows = []
     for name, metrics in specs:
         before = metrics(raw_tables[f"raw_{name}"])
-        after = metrics(clean_tables[f"clean_{name}"])
+        after = metrics(clean_tables[f"prep_{name}"])
         for metric, raw_value in before.items():
             clean_value = after[metric]
             if "(%)" in metric:
